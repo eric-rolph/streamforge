@@ -1,0 +1,10 @@
+{
+  "extName": {
+    "message": "StreamForge — 動画・メディアスタジオ",
+    "description": "Extension title in Japanese (<= 45 chars)"
+  },
+  "extDesc": {
+    "message": "無料のローカル動画ダウンローダー。HLS/DASHリマックス、HEVC/H.264 MP4、Range Turbo、トリマー、ライブDVR、ギャラリー保存対応。",
+    "description": "Extension summary in Japanese (<= 132 chars)"
+  }
+}

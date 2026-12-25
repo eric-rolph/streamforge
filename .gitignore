@@ -1,0 +1,10 @@
+node_modules/
+dist/
+test-artifacts/
+.wrangler/
+rsi_campaign*/
+*.log
+.DS_Store
+Thumbs.db
+companion/com.streamforge.companion.json
+companion/streamforge-host.cmd

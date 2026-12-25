@@ -1,0 +1,4 @@
+StreamForge bundles @ffmpeg/core 0.12.10 (single-threaded WebAssembly build)
+Source: https://github.com/ffmpegwasm/ffmpeg.wasm
+License: GPL-2.0-or-later
+Files: ffmpeg-core.js, ffmpeg-core.wasm (loaded 100% locally — no remote code)

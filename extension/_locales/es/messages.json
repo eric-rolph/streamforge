@@ -1,0 +1,10 @@
+{
+  "extName": {
+    "message": "StreamForge — Estudio de Video y Medios",
+    "description": "Extension title in Spanish (<= 45 chars)"
+  },
+  "extDesc": {
+    "message": "Descargador local gratuito con remux HLS/DASH en JS puro, MP4 HEVC/H.264, Range Turbo, recortador, DVR en vivo y galería.",
+    "description": "Extension summary in Spanish (<= 132 chars)"
+  }
+}

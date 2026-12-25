@@ -1,0 +1,510 @@
+import {
+  AD_DOMAIN_PATTERNS,
+  AUDIO_EXTENSIONS,
+  IMAGE_EXTENSIONS,
+  SEGMENT_EXTENSIONS,
+  SUBTITLE_EXTENSIONS,
+  VIDEO_EXTENSIONS,
+} from "./constants.js";
+
+const NOISE_PATH_PATTERNS = [
+  /\/(pixel|beacon|telemetry|metrics|tracker|tracking|analytics|collect|heartbeat|stat)(\/|\?|$)/i,
+  /\.gif(\?|$)/i,
+  /favicon\.ico/i,
+  /\/sprite/i,
+  /\/blank\.(mp4|webm|gif)/i,
+];
+
+const SEGMENT_PATH_PATTERNS = [
+  /\/(seg|segment|chunk|frag|fragment)[-_]?\d+/i,
+  /-\d{3,}\.(ts|m4s|mp4|aac|cmfv|cmfa)(\?|$)/i,
+  /range=\d+-\d+/i,
+  /sq\/\d+/i,
+];
+
+export function extractExtension(url) {
+  try {
+    const parsed = new URL(url);
+    const pathname = parsed.pathname.toLowerCase();
+    const last = pathname.slice(pathname.lastIndexOf("/") + 1);
+    const dot = last.lastIndexOf(".");
+    if (dot === -1 || dot === last.length - 1) return "";
+    return last.slice(dot + 1);
+  } catch {
+    const clean = String(url || "").split("?")[0].split("#")[0].toLowerCase();
+    const dot = clean.lastIndexOf(".");
+    return dot >= 0 ? clean.slice(dot + 1) : "";
+  }
+}
+
+export function extractHostname(url) {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+export function isAdOrTrackerHost(hostname, customBlacklist = []) {
+  const host = String(hostname || "").toLowerCase();
+  if (!host) return false;
+  for (const pat of AD_DOMAIN_PATTERNS) {
+    if (host === pat || host.endsWith("." + pat)) return true;
+  }
+  for (const raw of customBlacklist) {
+    const pat = String(raw || "").trim().toLowerCase().replace(/^https?:\/\//, "").split("/")[0];
+    if (!pat) continue;
+    if (host === pat || host.endsWith("." + pat)) return true;
+  }
+  return false;
+}
+
+export function parseContentDispositionFilename(headerValue) {
+  if (!headerValue) return "";
+  const utfMatch = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(headerValue);
+  if (utfMatch) {
+    try {
+      return decodeURIComponent(utfMatch[1].trim().replace(/^["']|["']$/g, ""));
+    } catch {
+      return utfMatch[1].trim();
+    }
+  }
+  const plainMatch = /filename\s*=\s*(?:"([^"]+)"|'([^']+)'|([^;\s]+))/i.exec(headerValue);
+  return (plainMatch?.[1] || plainMatch?.[2] || plainMatch?.[3] || "").trim();
+}
+
+export function normalizeMediaUrl(url) {
+  try {
+    const u = new URL(url);
+    u.hash = "";
+    // Remove transient byte-range or cache-busting params, preserve auth/expiry/signature params
+    for (const key of ["_", "cb", "cachebust", "rnd"]) {
+      u.searchParams.delete(key);
+    }
+    return u.href;
+  } catch {
+    return String(url || "").split("#")[0];
+  }
+}
+
+export function classifyRequest({
+  url,
+  mimeType = "",
+  contentLength = 0,
+  contentDisposition = "",
+  initiator = "",
+  ignoreAdDomains = true,
+  blacklistDomains = [],
+  minMediaSizeBytes = 65536,
+} = {}) {
+  const result = {
+    kind: "ignore",
+    container: "",
+    ext: "",
+    isSegment: false,
+    isNoise: false,
+    canonicalKey: normalizeMediaUrl(url),
+    filenameHint: "",
+  };
+
+  if (!url || !/^https?:/i.test(url)) {
+    result.isNoise = true;
+    return result;
+  }
+
+  const host = extractHostname(url);
+  if (ignoreAdDomains && isAdOrTrackerHost(host, blacklistDomains)) {
+    result.isNoise = true;
+    return result;
+  }
+  if (!ignoreAdDomains && blacklistDomains.length && isAdOrTrackerHost(host, blacklistDomains)) {
+    result.isNoise = true;
+    return result;
+  }
+  if (initiator && isAdOrTrackerHost(extractHostname(initiator), blacklistDomains)) {
+    result.isNoise = true;
+    return result;
+  }
+
+  const lowerUrl = url.toLowerCase();
+  const mime = String(mimeType || "").split(";")[0].trim().toLowerCase();
+  let ext = extractExtension(url);
+  const cdName = parseContentDispositionFilename(contentDisposition);
+  if (cdName) {
+    result.filenameHint = cdName;
+    const cdExt = cdName.includes(".") ? cdName.slice(cdName.lastIndexOf(".") + 1).toLowerCase() : "";
+    if (cdExt && !ext) ext = cdExt;
+  }
+  result.ext = ext;
+
+  // Noise URLs (beacons, tiny gifs, favicons)
+  if (NOISE_PATH_PATTERNS.some((re) => re.test(lowerUrl))) {
+    result.isNoise = true;
+    return result;
+  }
+
+  // Manifests: HLS (.m3u8)
+  if (
+    ext === "m3u8" ||
+    ext === "m3u" ||
+    mime === "application/vnd.apple.mpegurl" ||
+    mime === "application/x-mpegurl" ||
+    mime === "audio/mpegurl" ||
+    mime === "audio/x-mpegurl"
+  ) {
+    result.kind = /master|index|manifest|playlist/.test(lowerUrl) ? "hls-master" : "hls-media";
+    result.container = "hls";
+    result.ext = "m3u8";
+    return result;
+  }
+
+  // Manifests: DASH (.mpd)
+  if (ext === "mpd" || mime === "application/dash+xml") {
+    result.kind = "dash-mpd";
+    result.container = "dash";
+    result.ext = "mpd";
+    return result;
+  }
+
+  // Subtitles
+  if (
+    SUBTITLE_EXTENSIONS.has(ext) ||
+    mime === "text/vtt" ||
+    mime === "application/x-subrip" ||
+    mime === "application/ttml+xml"
+  ) {
+    result.kind = "subtitle";
+    result.container = ext || (mime === "text/vtt" ? "vtt" : "srt");
+    result.ext = result.container === "webvtt" ? "vtt" : result.container;
+    return result;
+  }
+
+  // Explicit media segments (.ts, .m4s, .cmfv, etc.)
+  if (
+    SEGMENT_EXTENSIONS.has(ext) ||
+    mime === "video/mp2t" ||
+    mime === "video/iso.segment" ||
+    mime === "audio/iso.segment"
+  ) {
+    result.kind = "segment";
+    result.container = ext === "ts" || mime === "video/mp2t" ? "mpegts" : "fmp4";
+    result.isSegment = true;
+    return result;
+  }
+
+  // Check heuristic segment URLs for mp4/webm/aac chunks
+  const looksLikeSegment = SEGMENT_PATH_PATTERNS.some((re) => re.test(lowerUrl));
+
+  // Video
+  if (mime.startsWith("video/") || VIDEO_EXTENSIONS.has(ext)) {
+    const resolvedExt = ext || mimeToExt(mime) || "mp4";
+    if (looksLikeSegment && contentLength > 0 && contentLength < 8 * 1024 * 1024) {
+      result.kind = "segment";
+      result.container = resolvedExt;
+      result.isSegment = true;
+      return result;
+    }
+    if (contentLength > 0 && contentLength < minMediaSizeBytes) {
+      result.isNoise = true;
+      return result;
+    }
+    result.kind = "video";
+    result.container = resolvedExt;
+    result.ext = resolvedExt;
+    return result;
+  }
+
+  // Audio
+  if (mime.startsWith("audio/") || AUDIO_EXTENSIONS.has(ext)) {
+    const resolvedExt = ext || mimeToExt(mime) || "m4a";
+    if (looksLikeSegment && contentLength > 0 && contentLength < 4 * 1024 * 1024) {
+      result.kind = "segment";
+      result.container = resolvedExt;
+      result.isSegment = true;
+      return result;
+    }
+    if (contentLength > 0 && contentLength < Math.min(minMediaSizeBytes, 32768)) {
+      result.isNoise = true;
+      return result;
+    }
+    result.kind = "audio";
+    result.container = resolvedExt;
+    result.ext = resolvedExt;
+    return result;
+  }
+
+  // Images (kept only if explicitly requested for gallery)
+  if (mime.startsWith("image/") || IMAGE_EXTENSIONS.has(ext)) {
+    result.kind = "image";
+    result.container = ext || mimeToExt(mime) || "jpg";
+    result.ext = result.container;
+    return result;
+  }
+
+  return result;
+}
+
+function mimeToExt(mime) {
+  const map = {
+    "video/mp4": "mp4",
+    "video/webm": "webm",
+    "video/x-matroska": "mkv",
+    "video/quicktime": "mov",
+    "video/x-flv": "flv",
+    "video/x-msvideo": "avi",
+    "video/ogg": "ogv",
+    "video/3gpp": "3gp",
+    "audio/mpeg": "mp3",
+    "audio/mp4": "m4a",
+    "audio/aac": "aac",
+    "audio/ogg": "ogg",
+    "audio/opus": "opus",
+    "audio/flac": "flac",
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "audio/webm": "weba",
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+    "image/avif": "avif",
+    "image/gif": "gif",
+    "image/svg+xml": "svg",
+  };
+  return map[mime] || "";
+}
+
+export function parseCodecString(codecStr) {
+  if (!codecStr) return { video: "", audio: "", label: "" };
+  const parts = String(codecStr)
+    .split(",")
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+  let video = "";
+  let audio = "";
+
+  for (const p of parts) {
+    if (p.startsWith("avc1") || p.startsWith("avc3") || p === "h264") video = "H.264";
+    else if (p.startsWith("hev1") || p.startsWith("hvc1") || p === "hevc" || p === "h265") video = "HEVC";
+    else if (p.startsWith("av01") || p === "av1") video = "AV1";
+    else if (p.startsWith("vp09") || p.startsWith("vp9")) video = "VP9";
+    else if (p.startsWith("vp08") || p.startsWith("vp8")) video = "VP8";
+    else if (p.startsWith("mp4a.40.2") || p.startsWith("mp4a.40.5") || p.startsWith("mp4a.40.29") || p === "aac")
+      audio = "AAC";
+    else if (p.startsWith("mp4a.40.34") || p === "mp3") audio = "MP3";
+    else if (p.startsWith("opus")) audio = "Opus";
+    else if (p.startsWith("vorbis")) audio = "Vorbis";
+    else if (p.startsWith("flac")) audio = "FLAC";
+    else if (p.startsWith("ac-3") || p.startsWith("ac3")) audio = "AC-3";
+    else if (p.startsWith("ec-3") || p.startsWith("eac3")) audio = "E-AC-3";
+  }
+
+  const label = [video, audio].filter(Boolean).join(" / ");
+  return { video, audio, label };
+}
+
+export function resolutionLabel(width, height) {
+  const h = Number(height) || 0;
+  const w = Number(width) || 0;
+  const dim = h || (w ? Math.round((w * 9) / 16) : 0);
+  if (dim >= 2000 || w >= 3600) return "4K";
+  if (dim >= 1350 || w >= 2400) return "1440p";
+  if (dim >= 1000 || w >= 1800) return "1080p";
+  if (dim >= 680 || w >= 1200) return "720p";
+  if (dim >= 460) return "480p";
+  if (dim >= 340) return "360p";
+  if (dim >= 220) return "240p";
+  if (dim > 0) return `${dim}p`;
+  return "";
+}
+
+export function formatBytes(bytes) {
+  const b = Number(bytes);
+  if (!Number.isFinite(b) || b <= 0) return "";
+  if (b < 1024) return `${Math.round(b)} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(0)} KB`;
+  if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(b < 10 * 1024 * 1024 ? 1 : 0)} MB`;
+  return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function formatDuration(seconds) {
+  const s = Number(seconds);
+  if (!Number.isFinite(s) || s <= 0) return "";
+  const total = Math.round(s);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const sec = total % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(sec)}` : `${m}:${pad(sec)}`;
+}
+
+export function formatBitrate(bps) {
+  const n = Number(bps);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)} Mbps`;
+  return `${Math.round(n / 1000)} kbps`;
+}
+
+export function estimateSizeFromBitrate(bps, durationSeconds) {
+  const b = Number(bps);
+  const d = Number(durationSeconds);
+  if (!Number.isFinite(b) || !Number.isFinite(d) || b <= 0 || d <= 0) return 0;
+  return Math.round((b * d) / 8);
+}
+
+/**
+ * Parses "HH:MM:SS.ms", "MM:SS", "SS.ms", or raw seconds string into a number.
+ * Returns null if empty or invalid.
+ */
+export function parseTimecodeToSeconds(str) {
+  if (str === null || str === undefined) return null;
+  const clean = String(str).trim();
+  if (!clean) return null;
+  if (/^\d+(?:\.\d+)?$/.test(clean)) {
+    const val = parseFloat(clean);
+    return Number.isFinite(val) && val >= 0 ? val : null;
+  }
+  const parts = clean.split(":").map((p) => Number(p.trim()));
+  if (parts.length < 2 || parts.length > 3 || parts.some((n) => !Number.isFinite(n) || n < 0)) {
+    return null;
+  }
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return parts[0] * 3600 + parts[1] * 60 + parts[2];
+}
+
+/**
+ * Parses a pasted direct URL OR a Chrome DevTools copied `curl` command
+ * (POSIX single-quoted, double-quoted, or PowerShell/cmd caret-escaped).
+ */
+export function parsePastedInput(rawText) {
+  const text = String(rawText || "").trim();
+  if (!text) return null;
+
+  // Direct URL
+  if (/^https?:\/\/\S+$/i.test(text)) {
+    return { url: text, headers: {}, filenameHint: "" };
+  }
+
+  // Collapse line continuations (`\` in POSIX, `^` in cmd, `` ` `` in PowerShell)
+  const normalized = text
+    .replace(/\\\r?\n/g, " ")
+    .replace(/\^\r?\n/g, " ")
+    .replace(/`\r?\n/g, " ")
+    .replace(/\r?\n/g, " ");
+
+  if (!/^\s*curl(?:\.exe)?\s+/i.test(normalized)) {
+    // Fallback: extract first URL found inside pasted text
+    const firstUrl = /(https?:\/\/[^\s"'`<>]+)/i.exec(normalized);
+    if (!firstUrl) return null;
+    return { url: firstUrl[1], headers: {}, filenameHint: "" };
+  }
+
+  // Tokenize quoted arguments cleanly
+  const tokens = [];
+  const re = /"((?:\\.|[^"\\])*)"|'([^']*)'|(\S+)/g;
+  let m;
+  while ((m = re.exec(normalized)) !== null) {
+    if (m[1] !== undefined) tokens.push(m[1].replace(/\\(["\\$`])/g, "$1").replace(/\^([&|<>^"%])/g, "$1"));
+    else if (m[2] !== undefined) tokens.push(m[2]);
+    else tokens.push(m[3].replace(/\^([&|<>^"%])/g, "$1"));
+  }
+
+  let url = "";
+  const headers = {};
+  let filenameHint = "";
+
+  const applyHeader = (line) => {
+    const colon = String(line || "").indexOf(":");
+    if (colon <= 0) return;
+    const k = line.slice(0, colon).trim().toLowerCase();
+    const v = line.slice(colon + 1).trim();
+    if (k === "referer" || k === "referrer") headers.referer = v;
+    else if (k === "origin") headers.origin = v;
+    else if (k === "user-agent") headers.userAgent = v;
+  };
+
+  for (let i = 1; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if ((tok === "-H" || tok === "--header") && i + 1 < tokens.length) {
+      applyHeader(tokens[++i]);
+    } else if ((tok === "-e" || tok === "--referer") && i + 1 < tokens.length) {
+      headers.referer = tokens[++i];
+    } else if ((tok === "-A" || tok === "--user-agent") && i + 1 < tokens.length) {
+      headers.userAgent = tokens[++i];
+    } else if ((tok === "-o" || tok === "--output") && i + 1 < tokens.length) {
+      filenameHint = tokens[++i];
+    } else if (tok === "--url" && i + 1 < tokens.length) {
+      url = tokens[++i];
+    } else if (/^https?:\/\//i.test(tok) && !url) {
+      url = tok;
+    }
+  }
+
+  if (!url) return null;
+  return { url, headers, filenameHint };
+}
+
+/**
+ * Detects video-only + audio-only sibling pairs on the same tab/host
+ * (e.g., Reddit v.redd.it DASH_1080.mp4 + DASH_AUDIO_128.mp4, CMAF_* + CMAF_AUDIO_*).
+ * Returns Map<videoItemId, audioItem>.
+ */
+export function detectAudioVideoSiblings(items) {
+  const pairings = new Map();
+  if (!Array.isArray(items) || items.length < 2) return pairings;
+
+  const isVideoCandidate = (it) =>
+    !it.isRawSegment &&
+    !it.isDrm &&
+    it.kind === "video" &&
+    !/audio/i.test(it.url || "");
+
+  const isAudioCandidate = (it) => {
+    if (it.isRawSegment || it.isDrm) return false;
+    if (it.kind === "audio") return true;
+    // Reddit & similar CDNs serve video/mp4 audio-only tracks named DASH_AUDIO_*.mp4 / CMAF_AUDIO_*.mp4
+    return /(?:^|[_/-])audio(?:[_/-]|\.|\?|$)/i.test(it.url || "");
+  };
+
+  const getDirPrefix = (urlStr) => {
+    try {
+      const u = new URL(urlStr);
+      const path = u.pathname;
+      const lastSlash = path.lastIndexOf("/");
+      return `${u.origin}${lastSlash >= 0 ? path.slice(0, lastSlash + 1) : "/"}`;
+    } catch {
+      return "";
+    }
+  };
+
+  const audios = items.filter(isAudioCandidate);
+  if (!audios.length) return pairings;
+
+  for (const vid of items) {
+    if (!isVideoCandidate(vid)) continue;
+    const vidDir = getDirPrefix(vid.url);
+    if (!vidDir) continue;
+
+    // 1. Exact directory match (e.g. v.redd.it/<id>/DASH_720.mp4 + DASH_AUDIO_128.mp4)
+    const sameDirAudios = audios
+      .filter((a) => a.id !== vid.id && getDirPrefix(a.url) === vidDir)
+      .sort((a, b) => (b.sizeBytes || 0) - (a.sizeBytes || 0));
+
+    if (sameDirAudios.length) {
+      pairings.set(vid.id, sameDirAudios[0]);
+      continue;
+    }
+
+    // 2. Fallback: same origin + same tab when video URL hints muted/video-only
+    if (/(?:^|[_/-])(videoonly|video|v\d+)(?:[_/-]|\.|\?|$)/i.test(vid.url || "")) {
+      try {
+        const origin = new URL(vid.url).origin;
+        const match = audios.find((a) => a.id !== vid.id && a.tabId === vid.tabId && new URL(a.url).origin === origin);
+        if (match) pairings.set(vid.id, match);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return pairings;
+}

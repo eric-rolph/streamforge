@@ -1,0 +1,23 @@
+{
+  "name": "streamforge-extension",
+  "version": "4.1.0",
+  "description": "Free, open-source Chrome MV3 media studio, pure-JS H.264/HEVC HLS/DASH remuxer, Range Turbo, trimmer, live DVR, and optional GPU FFmpeg companion.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "icons": "node scripts/generate-icons.mjs",
+    "verify": "node scripts/verify-manifest.mjs",
+    "test:unit": "node --test tests/unit-parsers.test.mjs",
+    "test:remux": "node --test tests/integration-remux.test.mjs",
+    "test:companion": "node --test tests/integration-companion.test.mjs",
+    "test:e2e": "node tests/e2e-live-chrome.test.mjs",
+    "test:ui": "node tests/ui-smoke.test.mjs",
+    "cws:assets": "node scripts/generate-cws-assets.mjs",
+    "cws:pack": "node scripts/build-cws-package.mjs",
+    "test": "node scripts/verify-manifest.mjs && node --test tests/unit-parsers.test.mjs tests/integration-remux.test.mjs tests/integration-companion.test.mjs && node tests/e2e-live-chrome.test.mjs",
+    "release": "npm test && npm run test:ui && npm run cws:assets && npm run cws:pack"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

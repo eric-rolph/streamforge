@@ -1,5 +1,5 @@
 export const APP_NAME = "StreamForge";
-export const APP_VERSION = "4.1.0";
+export const APP_VERSION = "4.1.1";
 export const COMPANION_HOST_NAME = "com.streamforge.companion";
 
 export const DEFAULT_SETTINGS = {
@@ -112,12 +112,14 @@ export const MSG = {
   EXPORT_SETTINGS: "sf:export-settings",
   IMPORT_SETTINGS: "sf:import-settings",
   PREVIEW_HLS_CLIP: "sf:preview-hls-clip",
+  GENERATE_THUMBNAIL: "sf:generate-thumbnail",
   FETCH_SUBTITLE_PREVIEW: "sf:fetch-subtitle-preview",
   OFFSCREEN_CLEANUP_OPFS: "sf:offscreen-cleanup-opfs",
 
   // Content Script -> Service Worker
   CONTENT_PAGE_META: "sf:content-page-meta",
   CONTENT_MEDIA_ELEMENT: "sf:content-media-element",
+  CONTENT_VIDEO_POSTERS: "sf:content-video-posters",
   CONTENT_DETECTED_URL: "sf:content-detected-url",
   CONTENT_DRM_DETECTED: "sf:content-drm-detected",
   CONTENT_MSE_CODEC: "sf:content-mse-codec",

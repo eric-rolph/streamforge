@@ -37,6 +37,8 @@ const ui = {
   pairAudioId: "",
   hlsPreviewUrls: new Map(), // itemId -> blobUrl
   hlsPreviewLoading: false,
+  thumbRequestedIds: new Set(),
+  thumbLoadingIds: new Set(),
   subtitlePreviewText: "",
   subtitlePreviewId: "",
   state: {
@@ -355,6 +357,7 @@ function renderLeftColumn(items) {
   const list = items.map((it) => {
     const isSel = it.id === ui.selectedId;
     const isChecked = ui.batchSelected.has(it.id);
+    const isThumbLoading = ui.thumbLoadingIds.has(it.id);
     return h(
       "div",
       {
@@ -384,10 +387,20 @@ function renderLeftColumn(items) {
               },
             })
           : null,
+        h(
+          "div",
+          { class: `studio-list-thumb ${isThumbLoading ? "is-loading" : ""}` },
+          [
+            it.poster
+              ? h("img", { src: it.poster, alt: "", loading: "lazy" })
+              : icon(it.kind === "audio" ? "music" : it.kind === "subtitle" ? "subtitles" : "film", 14),
+          ]
+        ),
         h("div", { class: "media-meta" }, [
           h("h3", { class: "media-title", text: it.title || "Untitled media" }),
           h("div", { class: "badge-row" }, [
             h("span", { class: "badge is-kind", text: (it.ext || it.kind).toUpperCase() }),
+            it.domMatched ? h("span", { class: "badge is-onpage", text: "On page" }) : null,
             it.resolution ? h("span", { class: "badge is-res", text: it.resolution }) : null,
             it.isLive ? h("span", { class: "badge is-live", text: "LIVE" }) : null,
             it.isDrm ? h("span", { class: "badge is-drm", text: it.drmSchemes?.[0] || "DRM" }) : null,
@@ -1277,11 +1290,59 @@ function renderCompanionModal() {
   ]);
 }
 
+let dashThumbRunning = 0;
+const dashThumbQueue = [];
+
+function drainDashThumbQueue() {
+  while (dashThumbRunning < 2 && dashThumbQueue.length > 0) {
+    const itemId = dashThumbQueue.shift();
+    dashThumbRunning++;
+    ui.thumbLoadingIds.add(itemId);
+    sendMsg(MSG.GENERATE_THUMBNAIL, { itemId })
+      .then((res) => {
+        if (res?.ok && res.poster) {
+          for (const arr of [ui.state.tabItems, ui.state.allItems]) {
+            const target = (arr || []).find((i) => i.id === itemId);
+            if (target) {
+              target.poster = res.poster;
+              target.posterSource = "frame";
+              if (!target.width && res.width) target.width = res.width;
+              if (!target.height && res.height) target.height = res.height;
+            }
+          }
+        }
+      })
+      .finally(() => {
+        dashThumbRunning--;
+        ui.thumbLoadingIds.delete(itemId);
+        render();
+        drainDashThumbQueue();
+      });
+  }
+}
+
+function requestMissingThumbnails(items) {
+  const videoCount = items.filter(
+    (i) => !i.isRawSegment && ["video", "hls-master", "hls-media", "dash-mpd"].includes(i.kind)
+  ).length;
+  let queuedAny = false;
+  for (const item of items.slice(0, 12)) {
+    if (!item || item.isDrm || item.isRawSegment || item.kind === "audio" || item.kind === "subtitle") continue;
+    if (item.poster && !(item.posterSource === "page-meta" && videoCount > 1)) continue;
+    if (ui.thumbRequestedIds.has(item.id)) continue;
+    ui.thumbRequestedIds.add(item.id);
+    dashThumbQueue.push(item.id);
+    queuedAny = true;
+  }
+  if (queuedAny) drainDashThumbQueue();
+}
+
 function render() {
   const histFocused = document.activeElement?.id === "sf-history-search";
   const histSel = histFocused ? document.activeElement.selectionStart : 0;
   const items = getFilteredItems();
   const selected = getSelectedItem(items);
+  requestMissingThumbnails(items);
 
   root.replaceChildren(
     renderTopbar(),

@@ -468,7 +468,7 @@ try {
   // 13. Diagnostics & DNR cleanup
   await new Promise((r) => setTimeout(r, 800));
   const diag = await sendMsg({ type: "sf:get-diagnostics" });
-  assert.equal(diag?.diagnostics?.version, "4.1.0", `Expected version 4.1.0, got ${diag?.diagnostics?.version}`);
+  assert.equal(diag?.diagnostics?.version, "4.1.1", `Expected version 4.1.1, got ${diag?.diagnostics?.version}`);
   assert.equal(diag?.diagnostics?.activeDnrRules, 0, `DNR rule leak: ${diag?.diagnostics?.activeDnrRules}`);
   record("Diagnostics & DNR Leak Check", `v${diag.diagnostics.version}, activeDnrRules=0, history=${diag.diagnostics.historyCount}, storage=${diag.diagnostics.storageBytes}B`);
 

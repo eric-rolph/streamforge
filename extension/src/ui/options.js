@@ -421,7 +421,7 @@ function render() {
       h("div", { class: "diag-grid" }, [
         h("div", { class: "diag-cell" }, [
           h("div", { class: "k", text: "Version" }),
-          h("div", { class: "v", text: diagnostics?.version || "4.1.0" }),
+          h("div", { class: "v", text: diagnostics?.version || "4.1.1" }),
         ]),
         h("div", { class: "diag-cell" }, [
           h("div", { class: "k", text: "Tracked tabs" }),

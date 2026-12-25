@@ -30,6 +30,11 @@ const ui = {
   ingestOpen: false,
   ingestText: "",
   previewOpenIds: new Set(),
+  thumbRequestedIds: new Set(),
+  thumbLoadingIds: new Set(),
+  hlsPreviewUrls: new Map(), // itemId -> blobUrl
+  hlsPreviewLoadingIds: new Set(),
+  hlsPreviewErrors: new Map(),
   pageRecording: false,
   companionModalReason: "",
   toastText: "",
@@ -59,6 +64,10 @@ function h(tag, attrs = {}, children = []) {
     else if (k === "disabled") el.disabled = Boolean(v);
     else if (k === "checked") el.checked = Boolean(v);
     else if (k === "selected") el.selected = Boolean(v);
+    else if (k === "muted") { el.muted = Boolean(v); if (v) el.setAttribute("muted", ""); }
+    else if (k === "autoplay") { el.autoplay = Boolean(v); if (v) el.setAttribute("autoplay", ""); }
+    else if (k === "controls") { el.controls = Boolean(v); if (v) el.setAttribute("controls", ""); }
+    else if (k === "playsinline") { el.playsInline = Boolean(v); if (v) el.setAttribute("playsinline", ""); }
     else el.setAttribute(k, String(v));
   }
   for (const c of Array.isArray(children) ? children : [children]) {
@@ -118,6 +127,101 @@ async function refreshState() {
     applyTheme(ui.state.settings?.theme || "dark");
     render();
   }
+}
+
+let thumbQueueRunning = 0;
+const thumbQueue = [];
+const preservedPreviewVideos = new Map();
+
+function stashPreviewVideos(container) {
+  preservedPreviewVideos.clear();
+  if (!container) return;
+  for (const v of container.querySelectorAll(".preview-deck video[id]")) {
+    preservedPreviewVideos.set(v.id, v);
+  }
+}
+
+function needsAutoThumbnail(item, videoCountOnTab) {
+  if (!item || item.isDrm || item.isRawSegment || item.kind === "audio" || item.kind === "subtitle") return false;
+  if (item.poster && !(item.posterSource === "page-meta" && videoCountOnTab > 1)) return false;
+  return true;
+}
+
+function drainThumbQueue() {
+  while (thumbQueueRunning < 2 && thumbQueue.length > 0) {
+    const itemId = thumbQueue.shift();
+    thumbQueueRunning++;
+    ui.thumbLoadingIds.add(itemId);
+    sendMsg(MSG.GENERATE_THUMBNAIL, { itemId })
+      .then((res) => {
+        if (res?.ok && res.poster) {
+          const patchItem = (arr) => {
+            const target = (arr || []).find((i) => i.id === itemId);
+            if (target) {
+              target.poster = res.poster;
+              target.posterSource = "frame";
+              if (!target.width && res.width) target.width = res.width;
+              if (!target.height && res.height) target.height = res.height;
+            }
+          };
+          patchItem(ui.state.tabItems);
+          patchItem(ui.state.allItems);
+        }
+      })
+      .finally(() => {
+        thumbQueueRunning--;
+        ui.thumbLoadingIds.delete(itemId);
+        if (ui.view === "media") renderContentOnly();
+        drainThumbQueue();
+      });
+  }
+}
+
+function requestMissingThumbnails(items) {
+  const videoCount = items.filter(
+    (i) => !i.isRawSegment && ["video", "hls-master", "hls-media", "dash-mpd"].includes(i.kind)
+  ).length;
+  let queuedAny = false;
+  for (const item of items.slice(0, 12)) {
+    if (!needsAutoThumbnail(item, videoCount)) continue;
+    if (ui.thumbRequestedIds.has(item.id)) continue;
+    ui.thumbRequestedIds.add(item.id);
+    thumbQueue.push(item.id);
+    queuedAny = true;
+  }
+  if (queuedAny) drainThumbQueue();
+}
+
+async function fetchInlineHlsPreview(item, activeVar) {
+  if (ui.hlsPreviewLoadingIds.has(item.id)) return;
+  ui.hlsPreviewLoadingIds.add(item.id);
+  ui.hlsPreviewErrors.delete(item.id);
+  renderContentOnly();
+  const res = await sendMsg(MSG.PREVIEW_HLS_CLIP, {
+    url: activeVar?.url || item.url,
+    headers: item.headers || {},
+  });
+  ui.hlsPreviewLoadingIds.delete(item.id);
+  if (res?.ok && res.blobUrl) {
+    ui.hlsPreviewUrls.set(item.id, res.blobUrl);
+  } else {
+    ui.hlsPreviewErrors.set(item.id, res?.error || "Preview unavailable");
+  }
+  renderContentOnly();
+}
+
+function toggleInlinePreview(item, activeVar, isHlsStream) {
+  if (ui.previewOpenIds.has(item.id)) {
+    ui.previewOpenIds.delete(item.id);
+    renderContentOnly();
+    return;
+  }
+  ui.previewOpenIds.add(item.id);
+  if (isHlsStream && !ui.hlsPreviewUrls.has(item.id)) {
+    fetchInlineHlsPreview(item, activeVar);
+    return;
+  }
+  renderContentOnly();
 }
 
 async function toggleTheme() {
@@ -602,8 +706,11 @@ function renderMediaStrip(item) {
   void isHlsOrDash;
   const canTrim = !item.isDrm && !item.isLive && item.kind !== "subtitle";
   const isDirectPlayable = !item.isDrm && /\.(mp4|webm|mov|m4a|mp3|ogg)(\?|$)/i.test(activeVar?.url || item.url);
+  const isHlsStream = !item.isDrm && (item.kind === "hls-master" || item.kind === "hls-media");
+  const canInlinePreview = isDirectPlayable || isHlsStream;
 
   const badges = [h("span", { class: "badge is-kind", text: kindBadgeLabel(item) })];
+  if (item.domMatched) badges.push(h("span", { class: "badge is-onpage", text: "On page" }));
   const resText = activeVar?.resolution || item.resolution;
   if (resText) badges.push(h("span", { class: "badge is-res", text: resText }));
   const codecText = activeVar?.codecLabel || item.codecLabel;
@@ -624,9 +731,13 @@ function renderMediaStrip(item) {
     );
   }
 
+  const isThumbLoading = ui.thumbLoadingIds.has(item.id);
   const thumbContent = item.poster
     ? h("img", { src: item.poster, alt: "", loading: "lazy" })
     : icon(item.kind === "audio" ? "music" : item.kind === "subtitle" ? "subtitles" : "film", 20);
+  const playHint = canInlinePreview
+    ? h("span", { class: "thumb-play-hint", "aria-hidden": "true" }, [icon("play", 12)])
+    : null;
 
   const durOverlay = item.isLive
     ? h("span", { class: "thumb-duration is-live", text: "LIVE" })
@@ -788,19 +899,15 @@ function renderMediaStrip(item) {
       );
     }
 
-    if (isDirectPlayable) {
+    if (canInlinePreview) {
       controls.push(
         h(
           "button",
           {
             class: `btn-icon-sq ${isPreviewOpen ? "is-active" : ""}`,
-            title: "Inline video preview & PNG frame grabber",
+            title: isHlsStream ? "Generate inline HLS preview clip" : "Inline video preview & PNG frame grabber",
             "aria-label": "Preview video",
-            onClick: () => {
-              if (ui.previewOpenIds.has(item.id)) ui.previewOpenIds.delete(item.id);
-              else ui.previewOpenIds.add(item.id);
-              renderContentOnly();
-            },
+            onClick: () => toggleInlinePreview(item, activeVar, isHlsStream),
           },
           [icon("play", 12)]
         )
@@ -864,42 +971,76 @@ function renderMediaStrip(item) {
         ])
       : null;
 
+  const hlsBlobUrl = ui.hlsPreviewUrls.get(item.id);
+  const hlsLoading = ui.hlsPreviewLoadingIds.has(item.id);
+  const hlsErr = ui.hlsPreviewErrors.get(item.id);
+  const previewSrc = isDirectPlayable ? activeVar?.url || item.url : hlsBlobUrl;
+
+  const vidId = `sf-prev-${item.id.replace(/[^a-z0-9]/gi, "")}`;
+  let previewVideoEl = null;
+  if (previewSrc) {
+    const cached = preservedPreviewVideos.get(vidId);
+    if (cached && cached.getAttribute("src") === previewSrc) {
+      preservedPreviewVideos.delete(vidId);
+      previewVideoEl = cached;
+    } else {
+      previewVideoEl = h("video", {
+        class: "preview-video",
+        src: previewSrc,
+        poster: item.poster || undefined,
+        controls: true,
+        muted: isHlsStream,
+        playsinline: true,
+        autoplay: isHlsStream,
+        preload: isHlsStream ? "auto" : "metadata",
+        id: vidId,
+      });
+    }
+  }
+
   const previewDeck =
-    isPreviewOpen && isDirectPlayable
+    isPreviewOpen && canInlinePreview
       ? h("div", { class: "preview-deck" }, [
-          h("video", {
-            class: "preview-video",
-            src: activeVar?.url || item.url,
-            poster: item.poster || undefined,
-            controls: true,
-            preload: "metadata",
-            id: `sf-prev-${item.id.replace(/[^a-z0-9]/gi, "")}`,
-          }),
-          h("div", { class: "trim-actions" }, [
-            h("button", {
-              class: "btn-ghost",
-              onClick: () => {
-                const vid = document.getElementById(`sf-prev-${item.id.replace(/[^a-z0-9]/gi, "")}`);
-                if (!vid || !vid.videoWidth) {
-                  showToast("Wait for video frame to load");
-                  return;
-                }
-                try {
-                  const c = document.createElement("canvas");
-                  c.width = vid.videoWidth;
-                  c.height = vid.videoHeight;
-                  c.getContext("2d").drawImage(vid, 0, 0);
-                  const a = document.createElement("a");
-                  a.href = c.toDataURL("image/png");
-                  a.download = `${(item.title || "frame").replace(/[^\w.-]+/g, "_")}.png`;
-                  a.click();
-                  showToast("Saved PNG frame");
-                } catch {
-                  showToast("Cross-origin canvas blocked");
-                }
-              },
-            }, [icon("camera", 12), "Snap PNG"]),
-          ]),
+          previewVideoEl ||
+            h("div", { class: `preview-status ${hlsErr ? "is-error" : ""}` }, [
+              h("span", {
+                text: hlsLoading ? "Remuxing short HLS preview…" : hlsErr || "Loading preview…",
+              }),
+              hlsErr
+                ? h("button", {
+                    class: "btn-ghost",
+                    text: "Retry",
+                    onClick: () => fetchInlineHlsPreview(item, activeVar),
+                  })
+                : null,
+            ]),
+          previewSrc
+            ? h("div", { class: "trim-actions" }, [
+                h("button", {
+                  class: "btn-ghost",
+                  onClick: () => {
+                    const vid = document.getElementById(vidId);
+                    if (!vid || !vid.videoWidth) {
+                      showToast("Wait for video frame to load");
+                      return;
+                    }
+                    try {
+                      const c = document.createElement("canvas");
+                      c.width = vid.videoWidth;
+                      c.height = vid.videoHeight;
+                      c.getContext("2d").drawImage(vid, 0, 0);
+                      const a = document.createElement("a");
+                      a.href = c.toDataURL("image/png");
+                      a.download = `${(item.title || "frame").replace(/[^\w.-]+/g, "_")}.png`;
+                      a.click();
+                      showToast("Saved PNG frame");
+                    } catch {
+                      showToast("Cross-origin canvas blocked");
+                    }
+                  },
+                }, [icon("camera", 12), "Snap PNG"]),
+              ])
+            : null,
         ])
       : null;
 
@@ -1014,7 +1155,15 @@ function renderMediaStrip(item) {
             },
           })
         : null,
-      h("div", { class: "thumb-wrap" }, [thumbContent, durOverlay]),
+      h(
+        "div",
+        {
+          class: `thumb-wrap ${canInlinePreview ? "is-clickable" : ""} ${isThumbLoading ? "is-loading" : ""}`,
+          title: canInlinePreview ? "Click to preview clip" : undefined,
+          onClick: canInlinePreview ? () => toggleInlinePreview(item, activeVar, isHlsStream) : undefined,
+        },
+        [thumbContent, playHint, durOverlay]
+      ),
       h("div", { class: "media-meta" }, [
         h("h3", { class: "media-title", text: item.title || "Untitled media" }),
         h("div", { class: "badge-row" }, badges),
@@ -1056,6 +1205,7 @@ function renderMediaView() {
       ),
     ])];
   }
+  requestMissingThumbnails(items);
   return items.map((item) => renderMediaStrip(item));
 }
 
@@ -1543,6 +1693,7 @@ function renderContentOnly() {
   const main = document.getElementById("sf-main-content");
   if (!main) return render();
   const scrollTop = main.scrollTop;
+  stashPreviewVideos(main);
   main.replaceChildren();
   let nodes = [];
   if (ui.view === "media") nodes = renderMediaView();
@@ -1552,6 +1703,7 @@ function renderContentOnly() {
   for (const n of Array.isArray(nodes) ? nodes : [nodes]) {
     if (n) main.appendChild(n);
   }
+  preservedPreviewVideos.clear();
   main.scrollTop = scrollTop;
 }
 
@@ -1592,6 +1744,7 @@ function render() {
   const searchFocused = document.activeElement?.id === "sf-search-input";
   const selStart = searchFocused ? document.activeElement.selectionStart : 0;
 
+  stashPreviewVideos(appEl);
   appEl.replaceChildren();
   appEl.appendChild(renderTopbar());
   appEl.appendChild(renderNavTabs());
@@ -1609,6 +1762,7 @@ function render() {
   for (const n of Array.isArray(nodes) ? nodes : [nodes]) {
     if (n) main.appendChild(n);
   }
+  preservedPreviewVideos.clear();
   appEl.appendChild(main);
 
   const bar = renderTransferBar();
@@ -1633,6 +1787,12 @@ function render() {
 chrome.runtime.onMessage?.addListener((msg) => {
   if (msg?.type === MSG.STATE_UPDATED) {
     refreshState();
+  }
+});
+
+window.addEventListener("unload", () => {
+  for (const blobUrl of ui.hlsPreviewUrls.values()) {
+    chrome.runtime.sendMessage({ type: MSG.OFFSCREEN_RELEASE_BLOB, blobUrl }).catch(() => {});
   }
 });
 

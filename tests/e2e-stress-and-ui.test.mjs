@@ -1,5 +1,5 @@
 /**
- * Stress, Edge-Case & Interactive UI Live Chrome 159 E2E Suite (StreamForge v4.1.0).
+ * Stress, Edge-Case & Interactive UI Live Chrome 159 E2E Suite (StreamForge v4.1.1).
  * Exercises:
  *   1. Live HLS DVR recording (no #EXT-X-ENDLIST -> stop & save playable MP4)
  *   2. Multi-discontinuity HLS (#EXT-X-DISCONTINUITY) + separate audio rendition
@@ -482,7 +482,7 @@ try {
   await opCdp.send("Runtime.enable");
   await opCdp.send("Log.enable");
   await new Promise((r) => setTimeout(r, 900));
-  assert.ok(await ev(opCdp, `document.body.textContent.includes('4.1.0')`), "Options diagnostics missing 4.1.0");
+  assert.ok(await ev(opCdp, `document.body.textContent.includes('4.1.1')`), "Options diagnostics missing 4.1.1");
   assertNoPageErrors(opCdp, "options.html");
   console.log("  PASS  8. Interactive UI Automation — popup, sidepanel, dashboard & options all passed with 0 errors");
 

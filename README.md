@@ -1,4 +1,4 @@
-# StreamForge — Video & Media Studio (v4.1.0)
+# StreamForge — Video & Media Studio (v4.1.1)
 
 Free, open-source, local-first Chrome Manifest V3 media studio that detects, previews, trims, merges, remuxes, converts, and downloads non-DRM video, audio, subtitles, and image galleries directly inside your browser — with **zero accounts, zero watermarks, zero cooldowns, and zero telemetry**.
 
@@ -35,7 +35,7 @@ npm test              # Manifest/CSP audit + unit + remux + companion + live Chr
 node tests/e2e-extensive.test.mjs
 node tests/e2e-wasm-hybrid.test.mjs
 node tests/e2e-stress-and-ui.test.mjs
-npm run cws:pack      # Builds dist/streamforge-v4.1.0-cws.zip
+npm run cws:pack      # Builds dist/streamforge-v4.1.1-cws.zip
 ```
 
 ## License

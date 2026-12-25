@@ -18,7 +18,18 @@ const store = new StateStore();
 const companion = new CompanionBridge();
 const requestHeadersCache = new Map(); // requestId -> { referer, origin, userAgent }
 const parsedManifestUrls = new Set(); // avoid duplicate auto-fetches per session
+const manifestFailCounts = new Map(); // `${tabId}:${url}` -> attempts
+const thumbInFlight = new Map(); // itemId -> Promise
+const thumbFailed = new Set(); // capped at 300
 const offscreenCreating = { promise: null };
+
+function markThumbFailed(itemId) {
+  thumbFailed.add(itemId);
+  if (thumbFailed.size > 300) {
+    const oldest = thumbFailed.values().next().value;
+    if (oldest) thumbFailed.delete(oldest);
+  }
+}
 
 async function ensureOffscreen() {
   if (!chrome.offscreen) throw new Error("Offscreen API unavailable");
@@ -254,6 +265,7 @@ chrome.webRequest?.onHeadersReceived?.addListener(
 
     if (info.isNoise || info.kind === "ignore" || info.kind === "image") return;
 
+    const isManifest = info.kind === "hls-master" || info.kind === "hls-media" || info.kind === "dash-mpd";
     const item = store.upsertMediaItem(details.tabId, {
       url: details.url,
       canonicalKey: info.canonicalKey,
@@ -261,7 +273,7 @@ chrome.webRequest?.onHeadersReceived?.addListener(
       container: info.container,
       ext: info.ext,
       mimeType,
-      sizeBytes: contentLength,
+      sizeBytes: isManifest ? 0 : contentLength,
       isRawSegment: info.isSegment,
       headers: reqHeaders,
       fallbackTitle: info.filenameHint ? info.filenameHint.replace(/\.[a-z0-9]{2,5}$/i, "") : undefined,
@@ -269,12 +281,14 @@ chrome.webRequest?.onHeadersReceived?.addListener(
     });
 
     // Auto-enrich manifests in background so UI immediately shows resolutions/codecs/DRM
-    if (
-      (info.kind === "hls-master" || info.kind === "hls-media" || info.kind === "dash-mpd") &&
-      !parsedManifestUrls.has(`${details.tabId}:${details.url}`)
-    ) {
-      parsedManifestUrls.add(`${details.tabId}:${details.url}`);
-      parseAndAttachManifest(details.tabId, item.id, details.url, info.kind, reqHeaders).catch(() => {});
+    const mKey = `${details.tabId}:${details.url}`;
+    if (isManifest && !parsedManifestUrls.has(mKey)) {
+      parsedManifestUrls.add(mKey);
+      parseAndAttachManifest(details.tabId, item.id, details.url, info.kind, reqHeaders).catch(() => {
+        const tries = (manifestFailCounts.get(mKey) || 0) + 1;
+        manifestFailCounts.set(mKey, tries);
+        if (tries < 2) parsedManifestUrls.delete(mKey);
+      });
     }
   },
   { urls: ["http://*/*", "https://*/*"] },
@@ -286,18 +300,43 @@ chrome.webRequest?.onErrorOccurred?.addListener(
   { urls: ["http://*/*", "https://*/*"] }
 );
 
-async function fetchTextWithHeaders(url, headers = {}) {
-  return withHeaderRule(url, headers, async () => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12000);
-    try {
-      const res = await fetch(url, { credentials: "include", signal: controller.signal });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return await res.text();
-    } finally {
-      clearTimeout(timer);
+async function fetchTextOnce(url, credentials = "include", timeoutMs = 12000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { credentials, signal: controller.signal });
+    if (!res.ok) {
+      const err = new Error(`HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
     }
-  });
+    return await res.text();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchTextWithHeaders(url, headers = {}) {
+  try {
+    return await withHeaderRule(url, headers, async () => {
+      try {
+        return await fetchTextOnce(url, "include");
+      } catch (err) {
+        if (err?.name === "AbortError") throw err;
+        // Wildcard CORS CDNs (e.g. video.twimg.com) reject credentials:"include"
+        if (!err.status || err.status === 400 || err.status === 401 || err.status === 403) {
+          return await fetchTextOnce(url, "omit");
+        }
+        throw err;
+      }
+    });
+  } catch (err) {
+    if (err?.name !== "AbortError" && headers?.origin) {
+      const noOrigin = { ...headers, origin: "" };
+      return await withHeaderRule(url, noOrigin, () => fetchTextOnce(url, "omit"));
+    }
+    throw err;
+  }
 }
 
 async function parseAndAttachManifest(tabId, itemId, url, kind, headers = {}) {
@@ -416,6 +455,12 @@ chrome.tabs?.onRemoved?.addListener((tabId) => {
   for (const key of parsedManifestUrls) {
     if (key.startsWith(`${tabId}:`)) parsedManifestUrls.delete(key);
   }
+  for (const key of manifestFailCounts.keys()) {
+    if (key.startsWith(`${tabId}:`)) manifestFailCounts.delete(key);
+  }
+  for (const key of thumbFailed) {
+    if (key.startsWith(`${tabId}:`)) thumbFailed.delete(key);
+  }
 });
 
 chrome.tabs?.onActivated?.addListener(({ tabId }) => {
@@ -429,6 +474,17 @@ chrome.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
     for (const key of parsedManifestUrls) {
       if (key.startsWith(`${tabId}:`)) parsedManifestUrls.delete(key);
     }
+    for (const key of manifestFailCounts.keys()) {
+      if (key.startsWith(`${tabId}:`)) manifestFailCounts.delete(key);
+    }
+    for (const key of thumbFailed) {
+      if (key.startsWith(`${tabId}:`)) thumbFailed.delete(key);
+    }
+  } else if (changeInfo.url || changeInfo.title) {
+    const patch = {};
+    if (changeInfo.url) patch.pageUrl = changeInfo.url;
+    if (changeInfo.title) patch.title = changeInfo.title;
+    store.updatePageMeta(tabId, patch);
   }
 });
 
@@ -510,6 +566,13 @@ async function handleMessageAsync(msg, sender) {
     case MSG.CONTENT_PAGE_META: {
       if (senderTabId >= 0) {
         store.updatePageMeta(senderTabId, msg.meta || {});
+      }
+      return {};
+    }
+
+    case MSG.CONTENT_VIDEO_POSTERS: {
+      if (senderTabId >= 0 && !isRestrictedPlatformUrl(sender.tab?.url)) {
+        store.updateVideoPosters(senderTabId, msg.entries || [], msg.pageUrl || sender.tab?.url || "");
       }
       return {};
     }
@@ -619,6 +682,16 @@ async function handleMessageAsync(msg, sender) {
     // --- UI Queries & Controls ---
     case MSG.GET_STATE: {
       const tabId = await getActiveTabId(msg.tabId);
+      if (tabId !== null && !store.getTabState(tabId).pageMeta.pageUrl) {
+        try {
+          const tabInfo = await chrome.tabs.get(tabId);
+          if (tabInfo?.url && /^https?:/i.test(tabInfo.url)) {
+            store.updatePageMeta(tabId, { pageUrl: tabInfo.url, title: tabInfo.title || "" });
+          }
+        } catch {
+          // ignore
+        }
+      }
       return { state: store.buildSnapshot(tabId) };
     }
 
@@ -641,6 +714,15 @@ async function handleMessageAsync(msg, sender) {
     case MSG.RESCAN_TAB: {
       const tabId = await getActiveTabId(msg.tabId);
       if (tabId !== null) {
+        for (const key of thumbFailed) {
+          if (key.startsWith(`${tabId}:`)) thumbFailed.delete(key);
+        }
+        const tabState = store.getTabState(tabId);
+        for (const it of tabState.items.values()) {
+          if (!it.manifest && (it.kind === "hls-master" || it.kind === "hls-media" || it.kind === "dash-mpd")) {
+            parseAndAttachManifest(tabId, it.id, it.url, it.kind, it.headers || {}).catch(() => {});
+          }
+        }
         try {
           await chrome.tabs.sendMessage(tabId, { type: "sf:trigger-rescan" });
         } catch {
@@ -893,32 +975,139 @@ async function handleMessageAsync(msg, sender) {
       return { text: String(text || "").slice(0, 12000) };
     }
 
+    case MSG.GENERATE_THUMBNAIL: {
+      const item = store.getItemById(msg.itemId);
+      if (!item || item.isDrm || item.isRawSegment || item.kind === "audio" || item.kind === "subtitle") {
+        return { poster: "" };
+      }
+      if (item.poster && item.posterSource !== "page-meta") {
+        return { poster: item.poster, width: item.width || 0, height: item.height || 0 };
+      }
+      if (thumbFailed.has(item.id)) {
+        return { poster: "" };
+      }
+      if (thumbInFlight.has(item.id)) {
+        return await thumbInFlight.get(item.id);
+      }
+
+      const work = (async () => {
+        try {
+          await ensureOffscreen();
+          let variantUrl = "";
+          let dashVariant = null;
+          if (item.kind === "hls-master" && item.manifest?.variants?.length) {
+            const smallest = [...item.manifest.variants].sort(
+              (a, b) => (a.bandwidth || a.height || 1e12) - (b.bandwidth || b.height || 1e12)
+            )[0];
+            variantUrl = smallest?.url || "";
+          } else if (item.kind === "dash-mpd" && item.manifest?.videoVariants?.length) {
+            dashVariant = [...item.manifest.videoVariants].sort(
+              (a, b) => (a.bandwidth || a.height || 1e12) - (b.bandwidth || b.height || 1e12)
+            )[0];
+          }
+          const targetUrl = variantUrl || item.url;
+          const runOnce = (hdrs) =>
+            withHeaderRule(targetUrl, hdrs, async () => {
+              return new Promise((resolveThumb, rejectThumb) => {
+                const timer = setTimeout(() => rejectThumb(new Error("Thumbnail timed out")), 15000);
+                chrome.runtime.sendMessage(
+                  {
+                    type: MSG.OFFSCREEN_START_JOB,
+                    jobId: `thumb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                    config: {
+                      mode: "generate-thumbnail",
+                      url: item.url,
+                      kind: item.kind,
+                      variantUrl,
+                      dashVariant,
+                      mimeType: item.mimeType || "",
+                      sizeBytes: item.sizeBytes || 0,
+                    },
+                  },
+                  (res) => {
+                    clearTimeout(timer);
+                    if (chrome.runtime.lastError) {
+                      rejectThumb(new Error(chrome.runtime.lastError.message));
+                      return;
+                    }
+                    if (res?.ok && res.poster) resolveThumb(res);
+                    else rejectThumb(new Error(res?.error || "Thumbnail extraction failed"));
+                  }
+                );
+              });
+            });
+
+          let thumbRes;
+          try {
+            thumbRes = await runOnce(item.headers || {});
+          } catch (firstErr) {
+            if (item.headers?.origin) {
+              thumbRes = await runOnce({ ...item.headers, origin: "" });
+            } else {
+              throw firstErr;
+            }
+          }
+
+          store.upsertMediaItem(item.tabId, {
+            id: item.id,
+            url: item.url,
+            poster: thumbRes.poster,
+            posterSource: "frame",
+            width: item.width || thumbRes.width || 0,
+            height: item.height || thumbRes.height || 0,
+            resolution: item.resolution || resolutionLabel(thumbRes.width, thumbRes.height),
+            forceTopLevel: true,
+          });
+          return { poster: thumbRes.poster, width: thumbRes.width || 0, height: thumbRes.height || 0 };
+        } catch {
+          markThumbFailed(item.id);
+          return { poster: "" };
+        } finally {
+          thumbInFlight.delete(item.id);
+        }
+      })();
+
+      thumbInFlight.set(item.id, work);
+      return await work;
+    }
+
     case MSG.PREVIEW_HLS_CLIP: {
       const url = msg.url;
       if (!url || isRestrictedPlatformUrl(url)) throw new Error("Preview unavailable");
       await ensureOffscreen();
-      const previewRes = await withHeaderRule(url, msg.headers || {}, async () => {
-        return new Promise((resolvePreview, rejectPreview) => {
-          const timer = setTimeout(() => rejectPreview(new Error("Preview timed out")), 18000);
-          chrome.runtime.sendMessage(
-            {
-              type: MSG.OFFSCREEN_START_JOB,
-              jobId: `prev_${Date.now()}`,
-              config: { mode: "hls-preview", url },
-              awaitPreview: true,
-            },
-            (res) => {
-              clearTimeout(timer);
-              if (chrome.runtime.lastError) {
-                rejectPreview(new Error(chrome.runtime.lastError.message));
-                return;
+      const runPreview = (hdrs) =>
+        withHeaderRule(url, hdrs, async () => {
+          return new Promise((resolvePreview, rejectPreview) => {
+            const timer = setTimeout(() => rejectPreview(new Error("Preview timed out")), 18000);
+            chrome.runtime.sendMessage(
+              {
+                type: MSG.OFFSCREEN_START_JOB,
+                jobId: `prev_${Date.now()}`,
+                config: { mode: "hls-preview", url },
+                awaitPreview: true,
+              },
+              (res) => {
+                clearTimeout(timer);
+                if (chrome.runtime.lastError) {
+                  rejectPreview(new Error(chrome.runtime.lastError.message));
+                  return;
+                }
+                if (res?.ok && res.blobUrl) resolvePreview(res);
+                else rejectPreview(new Error(res?.error || "Failed to generate HLS preview"));
               }
-              if (res?.ok && res.blobUrl) resolvePreview(res);
-              else rejectPreview(new Error(res?.error || "Failed to generate HLS preview"));
-            }
-          );
+            );
+          });
         });
-      });
+      let previewRes;
+      try {
+        previewRes = await runPreview(msg.headers || {});
+      } catch (firstErr) {
+        if (msg.headers?.origin) {
+          previewRes = await runPreview({ ...msg.headers, origin: "" });
+        } else {
+          throw firstErr;
+        }
+      }
       return { blobUrl: previewRes.blobUrl, duration: previewRes.duration || 0 };
     }
 

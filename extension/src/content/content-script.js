@@ -14,6 +14,7 @@
   const MSG = {
     CONTENT_PAGE_META: "sf:content-page-meta",
     CONTENT_MEDIA_ELEMENT: "sf:content-media-element",
+    CONTENT_VIDEO_POSTERS: "sf:content-video-posters",
     CONTENT_DETECTED_URL: "sf:content-detected-url",
     CONTENT_DRM_DETECTED: "sf:content-drm-detected",
     CONTENT_MSE_CODEC: "sf:content-mse-codec",
@@ -89,17 +90,97 @@
     }
   }
 
+  const GENERIC_VIDEO_LABELS = new Set([
+    "video",
+    "video player",
+    "embedded video",
+    "play",
+    "play video",
+    "media player",
+    "player",
+  ]);
+
+  function cleanSingleLine(str, maxLen = 72) {
+    const clean = String(str || "").replace(/\s+/g, " ").trim();
+    if (!clean) return "";
+    if (clean.length <= maxLen) return clean;
+    return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+  }
+
+  function extractNearestPostTitle(video) {
+    if (!video) return "";
+    for (const attr of ["title", "aria-label"]) {
+      const val = cleanSingleLine(video.getAttribute(attr) || "", 72);
+      if (val && !GENERIC_VIDEO_LABELS.has(val.toLowerCase())) return val;
+    }
+    const container = video.closest?.('article, [data-testid="tweet"], [role="article"], figure, section');
+    if (container) {
+      const tweetText = cleanSingleLine(container.querySelector('[data-testid="tweetText"]')?.textContent || "", 72);
+      if (tweetText) {
+        const userEl = container.querySelector('[data-testid="User-Name"] span');
+        const author = cleanSingleLine(userEl?.textContent || "", 24);
+        if (author && !author.startsWith("@") && !tweetText.toLowerCase().startsWith(author.toLowerCase())) {
+          return cleanSingleLine(`${author}: ${tweetText}`, 72);
+        }
+        return tweetText;
+      }
+      for (const sel of ["h1", "h2", "h3", "figcaption"]) {
+        const text = cleanSingleLine(container.querySelector(sel)?.textContent || "", 72);
+        if (text && !GENERIC_VIDEO_LABELS.has(text.toLowerCase())) return text;
+      }
+    }
+    return "";
+  }
+
+  function isVideoInViewport(video) {
+    try {
+      const rect = video.getBoundingClientRect();
+      if (rect.width < 80 || rect.height < 60) return false;
+      return (
+        rect.bottom > 0 &&
+        rect.right > 0 &&
+        rect.top < (window.innerHeight || document.documentElement.clientHeight || 0) &&
+        rect.left < (window.innerWidth || document.documentElement.clientWidth || 0)
+      );
+    } catch {
+      return false;
+    }
+  }
+
   const reportedUrls = new Set();
 
   function scanMediaElements() {
     const meta = getPageMeta();
     send(MSG.CONTENT_PAGE_META, { meta });
 
+    const videoPosters = [];
+    const seenPosters = new Set();
+
     for (const video of document.querySelectorAll("video")) {
-      const poster = absUrl(video.getAttribute("poster") || "") || tryGrabVideoThumbnail(video) || meta.poster;
+      const rawPoster = absUrl(video.getAttribute("poster") || "") || tryGrabVideoThumbnail(video);
+      const poster = rawPoster || meta.poster;
+      const postTitle = extractNearestPostTitle(video);
       const width = video.videoWidth || video.clientWidth || 0;
       const height = video.videoHeight || video.clientHeight || 0;
       const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+
+      // Capture poster/title metadata for ALL <video> elements, including blob: MSE players (e.g. X/Twitter)
+      if (rawPoster || postTitle) {
+        const pKey = `${rawPoster}|${postTitle}|${width}x${height}`;
+        if (!seenPosters.has(pKey) && videoPosters.length < 30) {
+          seenPosters.add(pKey);
+          videoPosters.push({
+            poster: rawPoster || "",
+            title: postTitle || "",
+            width,
+            height,
+            duration,
+            inViewport: isVideoInViewport(video),
+            isPlaying: Boolean(!video.paused && !video.ended && video.readyState >= 2),
+            pageUrl: location.href,
+          });
+        }
+      }
 
       const srcs = new Set();
       if (video.currentSrc) srcs.add(video.currentSrc);
@@ -120,7 +201,7 @@
             height,
             duration,
             poster,
-            title: video.getAttribute("title") || video.getAttribute("aria-label") || meta.title,
+            title: postTitle || video.getAttribute("title") || video.getAttribute("aria-label") || meta.title,
           },
         });
       }
@@ -161,6 +242,10 @@
           },
         });
       }
+    }
+
+    if (videoPosters.length) {
+      send(MSG.CONTENT_VIDEO_POSTERS, { entries: videoPosters, pageUrl: location.href });
     }
   }
 
@@ -493,10 +578,24 @@
     return false;
   });
 
-  // Initial scan + debounced DOM observer for SPAs
+  // Initial scan + debounced DOM/SPA observer
+  let lastHref = location.href;
   scanMediaElements();
+  window.addEventListener("popstate", () => {
+    lastHref = location.href;
+    scanMediaElements();
+  });
+  window.addEventListener("hashchange", () => {
+    lastHref = location.href;
+    scanMediaElements();
+  });
   let scanTimer = null;
   const observer = new MutationObserver(() => {
+    if (location.href !== lastHref) {
+      lastHref = location.href;
+      scanMediaElements();
+      return;
+    }
     if (scanTimer) return;
     scanTimer = setTimeout(() => {
       scanTimer = null;

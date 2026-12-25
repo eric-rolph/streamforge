@@ -88,6 +88,20 @@ async function waitIfPaused(state) {
   if (state.abort.signal.aborted) throw new DOMException("Cancelled", "AbortError");
 }
 
+async function fetchWithCredentialsFallback(url, { method = "GET", headers = {}, signal } = {}) {
+  try {
+    const res = await fetch(url, { method, credentials: "include", headers, signal });
+    if (res.status === 400 || res.status === 401 || res.status === 403) {
+      const retryRes = await fetch(url, { method, credentials: "omit", headers, signal });
+      return retryRes;
+    }
+    return res;
+  } catch (err) {
+    if (err?.name === "AbortError" || signal?.aborted) throw err;
+    return await fetch(url, { method, credentials: "omit", headers, signal });
+  }
+}
+
 async function fetchWithRetry(url, { signal, byteRange = null, retries = 3, asText = false } = {}) {
   let lastErr = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
@@ -96,8 +110,12 @@ async function fetchWithRetry(url, { signal, byteRange = null, retries = 3, asTe
       if (byteRange && byteRange.start >= 0) {
         headers.Range = byteRange.end >= 0 ? `bytes=${byteRange.start}-${byteRange.end}` : `bytes=${byteRange.start}-`;
       }
-      const res = await fetch(url, { credentials: "include", headers, signal });
-      if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+      const res = await fetchWithCredentialsFallback(url, { headers, signal });
+      if (!res.ok) {
+        const httpErr = new Error(`HTTP ${res.status} for ${url}`);
+        httpErr.status = res.status;
+        throw httpErr;
+      }
       if (asText) return await res.text();
       return new Uint8Array(await res.arrayBuffer());
     } catch (err) {
@@ -110,6 +128,13 @@ async function fetchWithRetry(url, { signal, byteRange = null, retries = 3, asTe
   }
   throw lastErr || new Error(`Failed to fetch ${url}`);
 }
+
+const resilientRangeFetch = (url, init = {}) =>
+  fetchWithCredentialsFallback(url, {
+    method: init.method || "GET",
+    headers: init.headers || {},
+    signal: init.signal,
+  });
 
 async function runConcurrentPool(items, concurrency, state, workerFn, onState = null) {
   const results = new Array(items.length);
@@ -282,6 +307,7 @@ async function emitFinalOutput(jobId, outputBytes, defaultMime, config, state) {
 async function executeFfmpegWasmJob(jobId, config, state) {
   const res = await downloadHttpRange(config.url, {
     connections: Math.max(1, Math.min(8, config.connections || 4)),
+    fetchFn: resilientRangeFetch,
     signal: state.abort.signal,
     waitIfPaused: () => waitIfPaused(state),
     onProgress: (p) => emit(MSG.OFFSCREEN_JOB_PROGRESS, { jobId, status: "fetching", ...p }),
@@ -472,6 +498,7 @@ async function executeDashVod(jobId, config, state) {
 async function executeHttpRangeJob(jobId, config, state) {
   const res = await downloadHttpRange(config.url, {
     connections: Math.max(1, Math.min(8, config.connections || 4)),
+    fetchFn: resilientRangeFetch,
     signal: state.abort.signal,
     waitIfPaused: () => waitIfPaused(state),
     onProgress: (p) => {
@@ -736,13 +763,170 @@ async function executeSubtitle(jobId, config, state) {
   emit(MSG.OFFSCREEN_JOB_COMPLETE, { jobId, blobUrl, sizeBytes: blob.size, mime });
 }
 
+async function captureVideoFrameFromBlob(blob, signal) {
+  const blobUrl = URL.createObjectURL(blob);
+  const video = document.createElement("video");
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = "auto";
+  video.src = blobUrl;
+
+  const waitEvent = (evName, timeoutMs) =>
+    new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new DOMException("Cancelled", "AbortError"));
+        return;
+      }
+      const onAbort = () => {
+        cleanup();
+        reject(new DOMException("Cancelled", "AbortError"));
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error(`Video ${evName} timeout`));
+      }, timeoutMs);
+      const onDone = () => {
+        cleanup();
+        resolve();
+      };
+      const onErr = () => {
+        cleanup();
+        reject(new Error("Video decode failed"));
+      };
+      const cleanup = () => {
+        clearTimeout(timer);
+        video.removeEventListener(evName, onDone);
+        video.removeEventListener("error", onErr);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      video.addEventListener(evName, onDone, { once: true });
+      video.addEventListener("error", onErr, { once: true });
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+
+  try {
+    await waitEvent("loadeddata", 7000);
+    const vw = video.videoWidth || 0;
+    const vh = video.videoHeight || 0;
+    if (!vw || !vh) throw new Error("No video dimensions");
+    const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+    if (dur > 0.3) {
+      const targetTime = Math.min(0.6, dur * 0.1);
+      try {
+        video.currentTime = targetTime;
+        await waitEvent("seeked", 1800);
+      } catch {
+        // Fallback cleanly to frame 0
+      }
+    }
+    const targetW = Math.min(240, vw);
+    const targetH = Math.max(60, Math.min(240, Math.round((vh / vw) * targetW)));
+    const canvas = document.createElement("canvas");
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(video, 0, 0, targetW, targetH);
+    const poster = canvas.toDataURL("image/jpeg", 0.76);
+    if (!poster || poster.length < 100) throw new Error("Empty thumbnail frame");
+    return { ok: true, poster, width: vw, height: vh };
+  } finally {
+    try {
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    } catch {
+      // ignore
+    }
+    URL.revokeObjectURL(blobUrl);
+  }
+}
+
+async function executeGenerateThumbnail(config, state) {
+  const signal = state.abort.signal;
+  const kind = config.kind || "video";
+
+  if (kind === "hls-master" || kind === "hls-media") {
+    const getKey = makeKeyFetcher(signal);
+    let targetUrl = config.variantUrl || config.url;
+    let text = await fetchWithRetry(targetUrl, { signal, asText: true, retries: 1 });
+    let parsed = parseHlsManifest(text, targetUrl);
+    if (parsed.kind === "master") {
+      const smallest = [...parsed.variants].sort(
+        (a, b) => (a.bandwidth || a.height || 1e12) - (b.bandwidth || b.height || 1e12)
+      )[0];
+      targetUrl = smallest?.url || targetUrl;
+      text = await fetchWithRetry(targetUrl, { signal, asText: true, retries: 1 });
+      parsed = parseHlsManifest(text, targetUrl);
+    }
+    if (parsed.isDrm) throw new Error(`DRM protected stream (${parsed.drmSchemes.join(", ")})`);
+    const seg = parsed.segments[0];
+    if (!seg) throw new Error("No segments for thumbnail");
+
+    let initBytes = null;
+    const firstMap = seg.map?.uri ? seg.map : parsed.segments.find((s) => s.map?.uri)?.map;
+    if (firstMap?.uri) {
+      initBytes = await fetchWithRetry(firstMap.uri, { signal, byteRange: firstMap.byteRange, retries: 1 });
+    }
+    let bytes = await fetchWithRetry(seg.url, { signal, byteRange: seg.byteRange, retries: 1 });
+    if (seg.key && seg.key.method === "AES-128" && seg.key.uri) {
+      const k = await getKey(seg.key.uri);
+      bytes = await decryptAes128Segment(bytes, k, seg.key.iv || seg.sequence);
+    }
+    const outBytes =
+      parsed.container === "fmp4"
+        ? concatFmp4Segments(initBytes, [bytes])
+        : remuxSegmentsToMp4([{ bytes, discontinuity: false }]);
+    return await captureVideoFrameFromBlob(new Blob([outBytes], { type: "video/mp4" }), signal);
+  }
+
+  if (kind === "dash-mpd") {
+    let variant = config.dashVariant || null;
+    if (!variant) {
+      const xml = await fetchWithRetry(config.url, { signal, asText: true, retries: 1 });
+      const parsed = parseDashManifest(xml, config.url);
+      if (parsed.isDrm) throw new Error(`DRM protected DASH stream (${parsed.drmSchemes.join(", ")})`);
+      variant = [...parsed.videoVariants].sort(
+        (a, b) => (a.bandwidth || a.height || 1e12) - (b.bandwidth || b.height || 1e12)
+      )[0];
+    }
+    if (!variant || variant.isDrm) throw new Error("No non-DRM DASH video variant");
+    const seg = variant.segments?.[0];
+    if (!seg) throw new Error("No DASH segments for thumbnail");
+    const initBytes = variant.initUrl
+      ? await fetchWithRetry(variant.initUrl, { signal, byteRange: variant.initByteRange, retries: 1 })
+      : null;
+    const segBytes = await fetchWithRetry(seg.url, { signal, byteRange: seg.byteRange, retries: 1 });
+    const outBytes = muxFmp4Tracks({ videoInit: initBytes, videoSegments: [segBytes] });
+    return await captureVideoFrameFromBlob(new Blob([outBytes], { type: "video/mp4" }), signal);
+  }
+
+  // Direct progressive video (fetch first 1.5 MB; fallback to full fetch for small/non-faststart/416 files)
+  const mime = (config.mimeType || "video/mp4").split(";")[0].trim() || "video/mp4";
+  const allowFull = !config.sizeBytes || config.sizeBytes <= 8 * 1024 * 1024;
+  let partialBytes = null;
+  try {
+    partialBytes = await fetchWithRetry(config.url, {
+      signal,
+      byteRange: { start: 0, end: 1572863 },
+      retries: 0,
+    });
+    return await captureVideoFrameFromBlob(new Blob([partialBytes], { type: mime }), signal);
+  } catch (err) {
+    if (err?.name === "AbortError" || !allowFull) throw err;
+    const fullBytes = await fetchWithRetry(config.url, { signal, retries: 1 });
+    return await captureVideoFrameFromBlob(new Blob([fullBytes], { type: mime }), signal);
+  }
+}
+
 async function executeHlsPreview(config, state) {
   const getKey = makeKeyFetcher(state.abort.signal);
   let targetUrl = config.url;
   let text = await fetchWithRetry(targetUrl, { signal: state.abort.signal, asText: true });
   let parsed = parseHlsManifest(text, targetUrl);
   if (parsed.kind === "master") {
-    targetUrl = parsed.variants[0]?.url || targetUrl;
+    const hdOrUnder = parsed.variants.filter((v) => v.height > 0 && v.height <= 720);
+    const chosen = hdOrUnder[0] || parsed.variants[parsed.variants.length - 1] || parsed.variants[0];
+    targetUrl = chosen?.url || targetUrl;
     text = await fetchWithRetry(targetUrl, { signal: state.abort.signal, asText: true });
     parsed = parseHlsManifest(text, targetUrl);
   }
@@ -872,6 +1056,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
     if (config.mode === "hls-preview") {
       executeHlsPreview(config, state)
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+      return true;
+    }
+
+    if (config.mode === "generate-thumbnail") {
+      executeGenerateThumbnail(config, state)
         .then((res) => sendResponse(res))
         .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
       return true;

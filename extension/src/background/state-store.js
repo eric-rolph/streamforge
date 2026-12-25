@@ -68,6 +68,7 @@ export class StateStore {
               items: itemsMap,
               drmDetected: Boolean(tabObj.drmDetected),
               mseCodecs: Array.isArray(tabObj.mseCodecs) ? tabObj.mseCodecs : [],
+              videoPosters: [],
             });
           }
         }
@@ -88,6 +89,7 @@ export class StateStore {
         items: new Map(),
         drmDetected: false,
         mseCodecs: [],
+        videoPosters: [],
         mseCapture: { armed: false, videoBytes: 0, audioBytes: 0, chunks: 0, blockedByDrm: false },
       };
       this.tabs.set(tabId, entry);
@@ -104,13 +106,24 @@ export class StateStore {
   updatePageMeta(tabId, meta = {}) {
     const tab = this.getTabState(tabId);
     tab.pageMeta = { ...tab.pageMeta, ...meta };
-    // Backfill title/poster onto items that don't have custom values yet
+    const videoItems = [...tab.items.values()].filter(
+      (i) => !i.isRawSegment && ["video", "hls-master", "hls-media", "dash-mpd"].includes(i.kind)
+    );
+    // Backfill title/poster cautiously so a single page meta never contaminates older SPA feed videos
     for (const item of tab.items.values()) {
-      if ((!item.title || item.title === "Untitled media" || item.title === item.fallbackTitle) && meta.title) {
+      const samePage = !item.pageUrl || !meta.pageUrl || item.pageUrl === meta.pageUrl;
+      if (
+        samePage &&
+        !item.domMatched &&
+        (!item.title || item.title === "Untitled media" || item.title === item.fallbackTitle || item.titleSource === "page-meta") &&
+        meta.title
+      ) {
         item.title = meta.title;
+        item.titleSource = "page-meta";
       }
-      if (!item.poster && meta.poster) {
+      if (!item.poster && meta.poster && videoItems.length <= 1 && samePage) {
         item.poster = meta.poster;
+        item.posterSource = "page-meta";
       }
       if (!item.pageUrl && meta.pageUrl) {
         item.pageUrl = meta.pageUrl;
@@ -118,6 +131,162 @@ export class StateStore {
     }
     this.schedulePersistSession();
     this.scheduleBroadcast();
+  }
+
+  updateVideoPosters(tabId, entries = [], pageUrl = "") {
+    const tab = this.getTabState(tabId);
+    const normalized = (Array.isArray(entries) ? entries : []).slice(0, 30).map((e) => ({
+      poster: String(e?.poster || ""),
+      title: String(e?.title || ""),
+      width: Number(e?.width) || 0,
+      height: Number(e?.height) || 0,
+      duration: Number(e?.duration) || 0,
+      inViewport: Boolean(e?.inViewport),
+      isPlaying: Boolean(e?.isPlaying),
+      pageUrl: String(e?.pageUrl || pageUrl || tab.pageMeta?.pageUrl || ""),
+    }));
+    tab.videoPosters = normalized;
+
+    let changed = false;
+    for (const item of tab.items.values()) {
+      if (item.domActive) {
+        item.domActive = false;
+        changed = true;
+      }
+    }
+    for (const item of tab.items.values()) {
+      if (this.applyDomPosterMatch(tab, item)) changed = true;
+    }
+    if (changed) {
+      this.schedulePersistSession();
+      this.scheduleBroadcast();
+    }
+  }
+
+  applyDomPosterMatch(tab, item) {
+    if (!item || item.isRawSegment || item.kind === "audio" || item.kind === "subtitle") return false;
+    const posters = tab.videoPosters || [];
+    if (!posters.length) return false;
+
+    const itemTokens = extractIdTokens(item.url);
+    let match = null;
+    let matchKind = "";
+
+    // Pass 1: Shared ID token match (handles X/Twitter amplify_video/<id> <-> amplify_video_thumb/<id> and slug stems)
+    if (itemTokens.size > 0) {
+      for (const entry of posters) {
+        if (!entry.poster) continue;
+        const pTokens = extractIdTokens(entry.poster);
+        let shared = false;
+        for (const tok of itemTokens) {
+          if (pTokens.has(tok)) {
+            shared = true;
+            break;
+          }
+        }
+        if (shared) {
+          match = entry;
+          matchKind = "token";
+          break;
+        }
+      }
+    }
+
+    // Pass 2: Strict single-video page fallback (zero duplicate plastering across multi-video feeds)
+    if (!match && posters.length === 1) {
+      const entry = posters[0];
+      const itemNums = [...itemTokens].filter((t) => /^\d{8,}$/.test(t));
+      const entryNums = [...extractIdTokens(entry.poster)].filter((t) => /^\d{8,}$/.test(t));
+      const conflictingNumericIds =
+        itemNums.length > 0 && entryNums.length > 0 && !itemNums.some((n) => entryNums.includes(n));
+      if (!conflictingNumericIds) {
+        const videoItems = [...tab.items.values()].filter(
+          (i) => !i.isRawSegment && ["video", "hls-master", "hls-media", "dash-mpd"].includes(i.kind)
+        );
+        const alreadyClaimed =
+          entry.poster &&
+          videoItems.some((i) => i.id !== item.id && i.domMatched && i.poster === entry.poster);
+        if (!alreadyClaimed) {
+          if (videoItems.length <= 1) {
+            match = entry;
+            matchKind = "fallback";
+          } else if (item.pageUrl && entry.pageUrl && item.pageUrl === entry.pageUrl) {
+            const samePageVids = videoItems.filter((i) => i.pageUrl === entry.pageUrl);
+            samePageVids.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+            if (samePageVids[0]?.id === item.id) {
+              match = entry;
+              matchKind = "fallback";
+            }
+          }
+        }
+      }
+    }
+
+    if (!match) return false;
+
+    let changed = false;
+    // If an exact token match succeeds, revoke any earlier fallback claim on the same poster
+    if (matchKind === "token" && match.poster) {
+      for (const other of tab.items.values()) {
+        if (other.id !== item.id && other.domMatchKind === "fallback" && other.poster === match.poster) {
+          other.domMatched = false;
+          other.domActive = false;
+          other.domMatchKind = "";
+          other.poster = "";
+          other.posterSource = "";
+          if (other.titleSource === "dom-video") {
+            other.title = tab.pageMeta?.title || other.fallbackTitle || "Untitled media";
+            other.titleSource = tab.pageMeta?.title ? "page-meta" : "fallback";
+          }
+          changed = true;
+        }
+      }
+    }
+
+    if (!item.domMatched) {
+      item.domMatched = true;
+      changed = true;
+    }
+    if (item.domMatchKind !== matchKind) {
+      item.domMatchKind = matchKind;
+      changed = true;
+    }
+    const nextActive = Boolean(match.inViewport || match.isPlaying);
+    if (item.domActive !== nextActive) {
+      item.domActive = nextActive;
+      changed = true;
+    }
+    if (match.poster && (!item.poster || item.posterSource === "page-meta")) {
+      item.poster = match.poster;
+      item.posterSource = "dom-video";
+      changed = true;
+    }
+    if (
+      match.title &&
+      (!item.title ||
+        item.title === "Untitled media" ||
+        item.title === item.fallbackTitle ||
+        item.title === tab.pageMeta?.title ||
+        item.titleSource === "page-meta" ||
+        looksLikeOpaqueId(item.title))
+    ) {
+      item.title = match.title;
+      item.titleSource = "dom-video";
+      changed = true;
+    }
+    if (!item.width && match.width) {
+      item.width = match.width;
+      changed = true;
+    }
+    if (!item.height && match.height) {
+      item.height = match.height;
+      changed = true;
+    }
+    if (!item.duration && match.duration) {
+      item.duration = match.duration;
+      changed = true;
+    }
+    return changed;
   }
 
   markDrmDetected(tabId, detail = "EME DRM") {
@@ -168,13 +337,16 @@ export class StateStore {
 
     const existing = tab.items.get(id);
     if (existing) {
+      const hasStrongExistingPoster = existing.posterSource === "dom-video" || existing.posterSource === "frame";
+      const useIncomingPoster = Boolean(incoming.poster && (incoming.posterSource || !hasStrongExistingPoster));
       const merged = {
         ...existing,
         ...incoming,
         id,
         canonicalKey: canonical,
         title: incoming.title || existing.title || tab.pageMeta.title || existing.fallbackTitle || "Untitled media",
-        poster: incoming.poster || existing.poster || tab.pageMeta.poster || "",
+        poster: useIncomingPoster ? incoming.poster : existing.poster || "",
+        posterSource: useIncomingPoster ? incoming.posterSource || "" : existing.posterSource || "",
         pageUrl: incoming.pageUrl || existing.pageUrl || tab.pageMeta.pageUrl || "",
         headers: { ...(existing.headers || {}), ...(incoming.headers || {}) },
         sizeBytes: Math.max(existing.sizeBytes || 0, incoming.sizeBytes || 0),
@@ -188,6 +360,7 @@ export class StateStore {
       if (incoming.manifest) merged.manifest = incoming.manifest;
       if (existing.manifest && !incoming.manifest) merged.manifest = existing.manifest;
       tab.items.set(id, merged);
+      this.applyDomPosterMatch(tab, merged);
       this.schedulePersistSession();
       this.scheduleBroadcast();
       this._notifyBadge(tabId);
@@ -207,6 +380,7 @@ export class StateStore {
       if (evictKey) tab.items.delete(evictKey);
     }
 
+    const allowPageMetaPoster = !incoming.poster && tab.items.size === 0 && Boolean(tab.pageMeta.poster);
     const item = {
       id,
       tabId,
@@ -216,8 +390,12 @@ export class StateStore {
       container: incoming.container || incoming.ext || "mp4",
       ext: incoming.ext || "mp4",
       title: incoming.title || tab.pageMeta.title || incoming.fallbackTitle || deriveTitleFromUrl(incoming.url),
+      titleSource: incoming.title ? incoming.titleSource || "explicit" : tab.pageMeta.title ? "page-meta" : "fallback",
       fallbackTitle: incoming.fallbackTitle || deriveTitleFromUrl(incoming.url),
-      poster: incoming.poster || tab.pageMeta.poster || "",
+      poster: incoming.poster || (allowPageMetaPoster ? tab.pageMeta.poster : ""),
+      posterSource: incoming.poster ? incoming.posterSource || "" : allowPageMetaPoster ? "page-meta" : "",
+      domMatched: Boolean(incoming.domMatched),
+      domActive: Boolean(incoming.domActive),
       pageUrl: incoming.pageUrl || tab.pageMeta.pageUrl || "",
       mimeType: incoming.mimeType || "",
       sizeBytes: incoming.sizeBytes || 0,
@@ -240,6 +418,7 @@ export class StateStore {
     };
 
     tab.items.set(id, item);
+    this.applyDomPosterMatch(tab, item);
     this.schedulePersistSession();
     this.scheduleBroadcast();
     this._notifyBadge(tabId);
@@ -375,6 +554,8 @@ export class StateStore {
   buildSnapshot(activeTabId = null) {
     const sortItems = (arr) =>
       arr.sort((a, b) => {
+        if (Boolean(b.domActive) !== Boolean(a.domActive)) return b.domActive ? 1 : -1;
+        if (Boolean(b.domMatched) !== Boolean(a.domMatched)) return b.domMatched ? 1 : -1;
         const rank = (it) => {
           if (it.kind === "hls-master" || it.kind === "dash-mpd") return 0;
           if (it.kind === "hls-media") return 1;
@@ -429,11 +610,18 @@ export class StateStore {
       this._persistTimer = null;
       const serialized = {};
       for (const [tabId, tab] of this.tabs.entries()) {
+        const rawItems = [...tab.items.values()].slice(0, MAX_ITEMS_PER_TAB);
+        const safeItems = rawItems.map((it, idx) => {
+          if (it.poster && it.poster.startsWith("data:") && (it.poster.length > 24000 || idx >= 25)) {
+            return { ...it, poster: "", posterSource: "" };
+          }
+          return it;
+        });
         serialized[tabId] = {
           pageMeta: tab.pageMeta,
           drmDetected: tab.drmDetected,
           mseCodecs: tab.mseCodecs,
-          items: [...tab.items.values()].slice(0, MAX_ITEMS_PER_TAB),
+          items: safeItems,
         };
       }
       chrome.storage.session?.set?.({ [SESSION_MEDIA_KEY]: serialized }).catch(() => {});
@@ -474,4 +662,67 @@ function deriveTitleFromUrl(url) {
   } catch {
     return "Untitled media";
   }
+}
+
+const GENERIC_ID_STOPWORDS = new Set([
+  "playlist", "master", "manifest", "index", "index_0", "video", "stream", "media",
+  "chunk", "segment", "segments", "m3u8", "mp4", "webm", "default", "public",
+  "static", "assets", "images", "thumbs", "thumb", "poster", "preview", "format",
+  "medium", "large", "small", "original", "amplify", "amplify_video", "amplify_video_thumb",
+  "ext_tw_video", "ext_tw_video_thumb", "tweet_video", "twimg", "avc1", "mp4a",
+]);
+
+function extractIdTokens(str) {
+  const tokens = new Set();
+  if (!str || typeof str !== "string" || str.startsWith("data:")) return tokens;
+  let pathname = str;
+  let search = "";
+  try {
+    const u = new URL(str);
+    pathname = u.pathname;
+    search = u.search;
+  } catch {
+    // treat as raw path
+  }
+  const addToken = (raw) => {
+    const tok = String(raw || "").trim();
+    if (tok.length < 6) return;
+    if (GENERIC_ID_STOPWORDS.has(tok.toLowerCase())) return;
+    if (/^\d{8,}$/.test(tok) || /^[a-z0-9_]{6,}$/i.test(tok)) {
+      tokens.add(tok.toLowerCase());
+    }
+  };
+  for (const seg of pathname.split("/")) {
+    if (!seg) continue;
+    const stem = decodeURIComponent(seg).replace(/\.(m3u8|mpd|mp4|m4s|m4v|webm|mov|jpg|jpeg|png|webp|avif|gif)$/i, "");
+    addToken(stem);
+    for (const part of stem.split(/[-_/.,?&=#]+/)) {
+      addToken(part);
+    }
+  }
+  if (search) {
+    try {
+      const sp = new URLSearchParams(search);
+      for (const [, val] of sp.entries()) {
+        if (/^\d{8,}$/.test(val)) addToken(val);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return tokens;
+}
+
+function looksLikeOpaqueId(title) {
+  const t = String(title || "").trim();
+  if (!t || t === "Untitled media") return true;
+  if (/^[a-z0-9_-]{10,}$/i.test(t) && (/[0-9]/.test(t) || (/[a-z]/.test(t) && /[A-Z]/.test(t)))) {
+    return true;
+  }
+  const words = t.split(/\s+/);
+  if (words.length <= 3 && words.every((w) => /^[a-z0-9]{2,18}$/i.test(w))) {
+    const hasMixedOrDigit = words.some((w) => /[0-9]/.test(w) || (/[a-z]/.test(w) && /[A-Z]/.test(w)));
+    if (hasMixedOrDigit) return true;
+  }
+  return false;
 }

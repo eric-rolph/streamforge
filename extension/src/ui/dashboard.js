@@ -225,21 +225,20 @@ function renderTopbar() {
           class: `engine-pill ${comp.available ? "is-turbo" : "is-browser"}`,
           style: comp.available ? "" : "cursor:pointer;border:none;",
           title: comp.available
-            ? `Local FFmpeg companion connected (${comp.ffmpegVersion || "ready"})`
-            : "Pure-JS remuxer + bundled ffmpeg.wasm ready (zero install). Click for optional native companion setup.",
+            ? `Desktop FFmpeg companion connected (${comp.ffmpegVersion || "ready"})`
+            : "Processed locally in Chrome. Click for optional desktop FFmpeg setup.",
           onClick: comp.available
             ? undefined
             : () => {
-                ui.companionModalReason = "Upgrade to the optional free local FFmpeg Companion for NVIDIA NVENC GPU encoding and files over 256 MB.";
+                ui.companionModalReason = "Install the desktop companion if you want GPU encoding (NVENC/QSV/AMF) or to convert files larger than 256 MB.";
                 render();
               },
         },
         [
           h("span", { class: "dot" }),
-          comp.available ? `FFmpeg ${comp.ffmpegVersion || "Turbo"}${hwLabel}` : "In-Browser + WASM",
+          comp.available ? `FFmpeg ${comp.ffmpegVersion || "Connected"}${hwLabel}` : "Built-in",
         ]
       ),
-      comp.ytDlpAvailable ? h("span", { class: "badge is-pair", text: "yt-dlp ready" }) : null,
     ]),
     h("div", { class: "topbar-actions" }, [
       h(
@@ -473,7 +472,7 @@ function renderLeftColumn(items) {
 
   return h("section", { class: "studio-col" }, [
     h("div", { class: "studio-col-head" }, [
-      h("span", { text: `Media Library (${items.length})` }),
+      h("span", { text: `Media (${items.length})` }),
       h("div", { class: "inspector-actions" }, [
         items.length
           ? h("button", {
@@ -556,19 +555,19 @@ function renderLeftColumn(items) {
           "button",
           {
             class: `btn-ghost ${mse.armed ? "is-recording" : ""}`,
-            title: "Opt-in non-DRM MSE buffer capture",
+            title: "Capture playing video stream buffer (non-DRM only). Click once to arm, play video, click again to save.",
             onClick: async () => {
               if (mse.armed) {
                 await sendMsg(MSG.SAVE_MSE_CAPTURE);
-                showToast("Exporting captured MSE buffers");
+                showToast("Saving captured video buffer");
               } else {
                 const res = await sendMsg(MSG.TOGGLE_MSE_CAPTURE, { action: "enable" });
-                showToast(res.ok ? "MSE capture armed on active tab" : "Open a video tab first");
+                showToast(res.ok ? "Buffer capture on. Play the video, then click Save." : "Open a video tab first");
               }
               await refreshState();
             },
           },
-          [icon("cpu", 12), mse.armed ? `Save ${formatBytes((mse.videoBytes || 0) + (mse.audioBytes || 0)) || "MSE"}` : "MSE"]
+          [icon("cpu", 12), mse.armed ? `Save ${formatBytes((mse.videoBytes || 0) + (mse.audioBytes || 0)) || "buffer"}` : "Buffer"]
         ),
       ]),
     ]),
@@ -591,14 +590,14 @@ function renderLeftColumn(items) {
 function renderCenterColumn(item) {
   if (!item) {
     return h("section", { class: "studio-col" }, [
-      h("div", { class: "studio-col-head" }, [h("span", { text: "Broadcast Monitor" })]),
+      h("div", { class: "studio-col-head" }, [h("span", { text: "Preview & Trim" })]),
       h("div", { class: "studio-col-body" }, [
         h("div", { class: "empty-state" }, [
           h("div", { class: "empty-icon" }, [icon("film", 22)]),
           h("p", { class: "empty-title", text: "Select a stream to inspect" }),
           h("p", {
             class: "empty-desc",
-            text: "Preview video, grab crisp PNG frames, set visual IN/OUT trim points, or copy ffmpeg / yt-dlp / curl commands.",
+            text: "Preview a video, save a PNG frame, set trim points, or copy download commands.",
           }),
         ]),
       ]),
@@ -767,7 +766,7 @@ function renderCenterColumn(item) {
 
   return h("section", { class: "studio-col" }, [
     h("div", { class: "studio-col-head" }, [
-      h("span", { text: "Broadcast Monitor & Trimmer" }),
+      h("span", { text: "Preview & Trim" }),
       h("div", { class: "inspector-actions" }, [
         isDirectPlayable || hlsBlobUrl
           ? h("button", { class: "btn-ghost", onClick: grabFramePng }, [icon("camera", 12), "Snap PNG"])
@@ -997,7 +996,7 @@ function renderCenterColumn(item) {
                       ]),
                       h("label", {
                         style: "display:inline-flex;align-items:center;gap:5px;cursor:pointer;margin-left:8px;",
-                        title: "Powered by built-in FFmpeg WASM or native FFmpeg companion",
+                        title: "Even out audio loudness on export (EBU R128)",
                       }, [
                         h("input", {
                           type: "checkbox",
@@ -1006,7 +1005,7 @@ function renderCenterColumn(item) {
                             ui.normalizeAudio = e.target.checked;
                           },
                         }),
-                        "EBU R128 loudness norm",
+                        "Normalize volume",
                       ]),
                     ])
                   : null,
@@ -1222,15 +1221,8 @@ function renderRightColumn() {
                   h("div", { class: "job-head" }, [
                     h("span", { class: "job-title", text: job.filename || job.title }),
                     h("span", {
-                      class: `badge ${job.engine === "turbo" ? "is-turbo" : job.engine === "wasm" ? "is-wasm" : ""}`,
-                      text:
-                        job.engine === "turbo"
-                          ? "RANGE"
-                          : job.engine === "wasm"
-                            ? "WASM"
-                            : job.engine === "companion"
-                              ? "FFMPEG"
-                              : (job.format || "MP4").toUpperCase(),
+                      class: "badge",
+                      text: (job.format || "MP4").toUpperCase(),
                     }),
                   ]),
                   job.resolution ? h("div", { class: "badge-row" }, [h("span", { class: "badge is-res", text: job.resolution })]) : null,
@@ -1250,7 +1242,7 @@ function renderRightColumn() {
                     job.status === "completed"
                       ? `Saved · ${formatBytes(job.totalBytes || job.downloadedBytes)}`
                       : job.status === "transcoding"
-                        ? "Converting (FFmpeg WASM)..."
+                        ? "Converting..."
                         : `${job.percent || 0}%${job.segmentsTotal ? ` (${job.segmentsDone}/${job.segmentsTotal})` : ""}`,
                 }),
                 h("span", { text: job.speedBps > 0 ? `${formatBytes(job.speedBps)}/s` : job.status }),
@@ -1310,7 +1302,7 @@ function renderRightColumn() {
                   ]),
                   h("div", { class: "job-stats" }, [
                     h("span", { text: [entry.resolution, formatBytes(entry.sizeBytes)].filter(Boolean).join(" · ") || "Saved" }),
-                    h("span", { text: entry.engine || "browser" }),
+                    h("span", { text: entry.engine === "companion" ? "desktop" : "local" }),
                   ]),
                 ]),
               ]),
@@ -1362,11 +1354,11 @@ function renderCompanionModal() {
   return h("div", { class: "sf-modal-backdrop", onClick: (e) => { if (e.target === e.currentTarget) { ui.companionModalReason = ""; render(); } } }, [
     h("div", { class: "sf-modal", role: "dialog", "aria-modal": "true" }, [
       h("div", { class: "sf-modal-head" }, [
-        h("h3", { text: "Optional FFmpeg Companion" }),
+        h("h3", { text: "Desktop FFmpeg companion (optional)" }),
         h("button", { class: "btn-icon-sq", "aria-label": "Close", onClick: () => { ui.companionModalReason = ""; render(); } }, [icon("x", 13)]),
       ]),
       h("p", { class: "sf-modal-body", text: ui.companionModalReason }),
-      h("p", { class: "sf-modal-note", text: "Bundled ffmpeg.wasm already handles MP4, M4A, MKV, MOV, WebM, GIF, MP3, FLAC, WAV, Opus, trimming, and loudnorm with zero install. Add the free native companion for NVIDIA NVENC GPU encoding and files over 256 MB." }),
+      h("p", { class: "sf-modal-note", text: "Chrome's built-in FFmpeg already handles MP4, MKV, WebM, GIF, MP3, FLAC, trimming, and volume normalization without extra software. Download the companion folder from github.com/eric-rolph/streamforge, then run:" }),
       h("div", { class: "url-box", text: cmd }),
       h("div", { class: "sf-modal-actions" }, [
         h("button", { class: "btn-ghost", onClick: () => copyText(cmd, "Copied install command") }, [icon("copy", 12), "Copy command"]),

@@ -368,14 +368,14 @@ export class DownloadManager {
 
     if (hwFmt && !this.companion.available) {
       throw new Error(
-        `COMPANION_REQUIRED: GPU hardware encoding (${effectiveFormat.toUpperCase()}) requires the optional free local FFmpeg Companion.`
+        `COMPANION_REQUIRED: GPU encoding (${effectiveFormat.toUpperCase()}) requires the optional desktop FFmpeg companion.`
       );
     }
 
     const useWasm = !subtitleOnly && !isLive && !useCompanion && requiresTranscodeOrFilter;
     if (useWasm && item.sizeBytes > 256 * 1024 * 1024) {
       throw new Error(
-        `COMPANION_REQUIRED: Files over 256 MB (${Math.round(item.sizeBytes / 1048576)} MB) require the optional free local FFmpeg Companion.`
+        `COMPANION_REQUIRED: Files over 256 MB (${Math.round(item.sizeBytes / 1048576)} MB) require the optional desktop FFmpeg companion.`
       );
     }
 

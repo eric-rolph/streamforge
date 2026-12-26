@@ -262,7 +262,7 @@ try {
     returnByValue: true,
     expression: `new Promise((resolve) => chrome.runtime.sendMessage({ type: "sf:get-diagnostics" }, resolve))`,
   });
-  assert.equal(diagRes.result?.value?.diagnostics?.version, "4.6.0");
+  assert.equal(diagRes.result?.value?.diagnostics?.version, "4.6.1");
 
   // Trigger real popup UI check (zero uncaught exceptions)
   const uiExceptions = cdp.events.filter((e) => e.method === "Runtime.exceptionThrown");

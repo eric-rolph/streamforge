@@ -401,7 +401,7 @@ try {
   await new Promise((r) => setTimeout(r, 500));
 
   const diag0 = await ev(popupCdp, `new Promise((r) => chrome.runtime.sendMessage({ type: "sf:get-diagnostics" }, r))`);
-  assert.equal(diag0?.diagnostics?.version, "4.6.0", `Expected 4.5.0, got ${diag0?.diagnostics?.version}`);
+  assert.equal(diag0?.diagnostics?.version, "4.6.1", `Expected 4.6.1, got ${diag0?.diagnostics?.version}`);
 
   // 1) X/Twitter GraphQL JSON passive capture + dedupe + YouTube block
   console.log("[2/6] Testing X/Twitter GraphQL JSON capture, dedupe & YouTube block...");

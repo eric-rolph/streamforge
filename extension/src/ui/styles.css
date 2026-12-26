@@ -1123,6 +1123,62 @@ a:focus-visible {
   color: var(--text-primary);
 }
 
+details.settings-card {
+  gap: 0;
+}
+
+details.settings-card > summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+  user-select: none;
+}
+
+details.settings-card > summary::-webkit-details-marker {
+  display: none;
+}
+
+.summary-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.summary-chevron {
+  display: inline-flex;
+  color: var(--text-muted);
+  transition: transform 140ms ease;
+}
+
+details.settings-card[open] > summary .summary-chevron {
+  transform: rotate(180deg);
+}
+
+.settings-details-body {
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.settings-link {
+  color: var(--amber);
+  text-decoration: none;
+}
+
+.settings-link:hover {
+  text-decoration: underline;
+}
+
 .setting-row {
   display: flex;
   align-items: center;

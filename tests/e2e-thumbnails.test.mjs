@@ -370,7 +370,7 @@ try {
 
   // Verify version === 4.5.0
   const diag0 = await ev(popupCdp, `new Promise((r) => chrome.runtime.sendMessage({ type: "sf:get-diagnostics" }, r))`);
-  assert.equal(diag0?.diagnostics?.version, "4.6.0", `Expected 4.5.0, got ${diag0?.diagnostics?.version}`);
+  assert.equal(diag0?.diagnostics?.version, "4.6.1", `Expected 4.6.1, got ${diag0?.diagnostics?.version}`);
 
   // 3) X/Twitter-style page test
   console.log("[3/7] Testing X/Twitter blob: MSE poster, tweetText & numeric ID matching...");

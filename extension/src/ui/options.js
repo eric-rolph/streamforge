@@ -17,7 +17,9 @@ function h(tag, attrs = {}, children = []) {
     else if (k === "value") el.value = v;
     else if (k === "checked") el.checked = Boolean(v);
     else if (k === "selected") el.selected = Boolean(v);
-    else el.setAttribute(k, String(v));
+    else if (k === "open") {
+      if (v) el.open = true;
+    } else el.setAttribute(k, String(v));
   }
   for (const c of Array.isArray(children) ? children : [children]) {
     if (c === null || c === undefined || c === false) continue;
@@ -90,7 +92,7 @@ function makeToggle(checked, onChange, ariaLabel) {
     type: "checkbox",
     checked,
     "aria-label": ariaLabel,
-    onChange: (e) => onChange(e.target.checked),
+    onChange: (e) => onChange(e.target.checked, input),
   });
   return h("label", { class: "switch" }, [input, h("span", { class: "switch-slider" })]);
 }
@@ -114,6 +116,7 @@ function render() {
   const extId = chrome.runtime?.id || "<YOUR_EXTENSION_ID>";
   const installCmd = `.\\companion\\install-windows.ps1 -ExtensionId ${extId}`;
   const tokens = ["{title}", "{domain}", "{resolution}", "{codec}", "{date}", "{time}", "{ext}"];
+  const version = diagnostics?.version || "4.6.1";
 
   root.replaceChildren(
     h("header", { class: "options-header" }, [
@@ -121,7 +124,7 @@ function render() {
         h("img", { src: "../../icons/icon128.png", alt: "StreamForge icon" }),
         h("div", {}, [
           h("h1", { text: "StreamForge Settings" }),
-          h("p", { text: "Free, local-first media downloader — no account, no watermarks, no cooldowns." }),
+          h("p", { text: `Version ${version} · Runs locally in Chrome` }),
         ]),
       ]),
       h(
@@ -129,101 +132,85 @@ function render() {
         { class: `engine-pill ${companion.available ? "is-turbo" : "is-browser"}` },
         [
           h("span", { class: "dot" }),
-          companion.available ? `FFmpeg ${companion.ffmpegVersion || "Connected"}` : "In-Browser Mode",
+          companion.available ? `FFmpeg ${companion.ffmpegVersion || "Connected"}` : "Built-in FFmpeg",
         ]
       ),
     ]),
 
-    // General & Appearance
+    // 1. General
     h("section", { class: "settings-card" }, [
-      h("h2", { text: "General & appearance" }),
+      h("h2", { text: "General" }),
       h("div", { class: "setting-row" }, [
         h("div", { class: "setting-copy" }, [
           h("strong", { text: "Theme" }),
-          h("span", { text: "Match your workstation lighting." }),
         ]),
         h(
           "select",
           {
             class: "select-compact",
+            "aria-label": "Theme",
             onChange: (e) => savePatch({ theme: e.target.value }),
           },
           [
-            h("option", { value: "dark", selected: settings.theme === "dark", text: "Dark Studio" }),
-            h("option", { value: "light", selected: settings.theme === "light", text: "Light Desk" }),
-            h("option", { value: "system", selected: settings.theme === "system", text: "Follow system" }),
+            h("option", { value: "dark", selected: settings.theme === "dark", text: "Dark" }),
+            h("option", { value: "light", selected: settings.theme === "light", text: "Light" }),
+            h("option", { value: "system", selected: settings.theme === "system", text: "System" }),
           ]
         ),
       ]),
       h("div", { class: "setting-row" }, [
         h("div", { class: "setting-copy" }, [
-          h("strong", { text: "Download engine" }),
-          h("span", { text: "Auto uses FFmpeg Turbo for streams when connected, otherwise runs in-browser." }),
+          h("strong", { text: "Hover button on videos" }),
+          h("span", { text: "Show a Save button when you hover over videos on a page." }),
         ]),
-        h(
-          "select",
-          {
-            class: "select-compact",
-            onChange: (e) => savePatch({ preferredEngine: e.target.value }),
+        makeToggle(settings.floatingOverlay !== false, (v) => savePatch({ floatingOverlay: v }), "Hover button on videos"),
+      ]),
+      h("div", { class: "setting-row" }, [
+        h("div", { class: "setting-copy" }, [
+          h("strong", { text: "Autoplay video previews" }),
+          h("span", { text: "Play muted previews in Media, Queue, and History while open. Pauses off-screen." }),
+        ]),
+        makeToggle(settings.autoplayThumbnails !== false, (v) => savePatch({ autoplayThumbnails: v }), "Autoplay video previews"),
+      ]),
+      h("div", { class: "setting-row" }, [
+        h("div", { class: "setting-copy" }, [
+          h("strong", { text: "Follow videos while scrolling" }),
+          h("span", { text: "Highlight and jump to the video in view in the Side Panel." }),
+        ]),
+        makeToggle(settings.followPageScroll !== false, (v) => savePatch({ followPageScroll: v }), "Follow videos while scrolling"),
+      ]),
+      h("div", { class: "setting-row" }, [
+        h("div", { class: "setting-copy" }, [
+          h("strong", { text: "Download notifications" }),
+          h("span", { text: "Notify when a download finishes." }),
+        ]),
+        makeToggle(
+          Boolean(settings.notifications),
+          async (v, inputEl) => {
+            if (v && chrome.permissions?.request) {
+              const granted = await chrome.permissions.request({ permissions: ["notifications"] }).catch(() => false);
+              if (!granted) {
+                inputEl.checked = false;
+                toast("Notification permission not granted");
+                render();
+                return;
+              }
+            }
+            await savePatch({ notifications: v });
+            await refreshDiagnostics();
           },
-          [
-            h("option", { value: "auto", selected: settings.preferredEngine === "auto", text: "Auto (recommended)" }),
-            h("option", { value: "browser", selected: settings.preferredEngine === "browser", text: "Always in-browser" }),
-            h("option", { value: "companion", selected: settings.preferredEngine === "companion", text: "Prefer FFmpeg" }),
-          ]
+          "Download notifications"
         ),
-      ]),
-      h("div", { class: "setting-row" }, [
-        h("div", { class: "setting-copy" }, [
-          h("strong", { text: "Completion notifications" }),
-          h("span", { text: "Show a subtle browser notification when downloads finish." }),
-        ]),
-        makeToggle(settings.notifications, (v) => savePatch({ notifications: v }), "Completion notifications"),
-      ]),
-      h("div", { class: "setting-row" }, [
-        h("div", { class: "setting-copy" }, [
-          h("strong", { text: "Show raw segments" }),
-          h("span", { text: "Display individual .ts and .m4s chunks in the Media list for debugging." }),
-        ]),
-        makeToggle(settings.showRawSegments, (v) => savePatch({ showRawSegments: v }), "Show raw segments"),
-      ]),
-      h("div", { class: "setting-row" }, [
-        h("div", { class: "setting-copy" }, [
-          h("strong", { text: "Floating video quick-grab button" }),
-          h("span", { text: "Show a discreet Save / Studio pill when hovering videos on web pages." }),
-        ]),
-        makeToggle(settings.floatingOverlay !== false, (v) => savePatch({ floatingOverlay: v }), "Floating video button"),
-      ]),
-      h("div", { class: "setting-row" }, [
-        h("div", { class: "setting-copy" }, [
-          h("strong", { text: "Autoplay video mini-thumbnails" }),
-          h("span", { text: "Stream muted low-bitrate previews inside thumbnails while the list is open (pauses off-screen to save CPU)." }),
-        ]),
-        makeToggle(settings.autoplayThumbnails !== false, (v) => savePatch({ autoplayThumbnails: v }), "Autoplay video mini-thumbnails"),
-      ]),
-      h("div", { class: "setting-row" }, [
-        h("div", { class: "setting-copy" }, [
-          h("strong", { text: "Follow page scroll in Side Panel" }),
-          h("span", { text: "Highlight and scroll to the video you are currently viewing as you browse feeds." }),
-        ]),
-        makeToggle(settings.followPageScroll !== false, (v) => savePatch({ followPageScroll: v }), "Follow page scroll"),
-      ]),
-      h("div", { class: "setting-row" }, [
-        h("div", { class: "setting-copy" }, [
-          h("strong", { text: "OPFS zero-RAM streaming" }),
-          h("span", { text: "Spill large downloads (>48 MB) to origin-private disk to keep browser memory low." }),
-        ]),
-        makeToggle(settings.useOpfsStreaming !== false, (v) => savePatch({ useOpfsStreaming: v }), "OPFS streaming"),
       ]),
     ]),
 
-    // Filenames & folders
+    // 2. Files & exports
     h("section", { class: "settings-card" }, [
-      h("h2", { text: "Filenames & folders" }),
+      h("h2", { text: "Files & exports" }),
       h("div", { class: "setting-row-col" }, [
         h("div", { class: "setting-copy" }, [
-          h("strong", { text: "Subfolder inside Downloads" }),
-          h("span", { text: "Leave blank to save directly into Chrome's default Downloads folder." }),
+          h("strong", { text: "Download subfolder" }),
+          h("span", { text: "Folder inside Chrome Downloads. Leave blank to save directly to Downloads." }),
         ]),
         h("input", {
           type: "text",
@@ -239,7 +226,7 @@ function render() {
       h("div", { class: "setting-row-col" }, [
         h("div", { class: "setting-copy" }, [
           h("strong", { text: "Filename template" }),
-          h("span", { text: "Illegal characters and Windows reserved names are sanitized automatically." }),
+          h("span", { text: "Invalid filename characters are removed automatically." }),
         ]),
         h("input", {
           type: "text",
@@ -272,61 +259,18 @@ function render() {
         ),
         h("div", { id: "sf-template-preview", class: "preview-box" }),
       ]),
+      h("div", { class: "setting-row" }, [
+        h("div", { class: "setting-copy" }, [
+          h("strong", { text: "Normalize audio volume" }),
+          h("span", { text: "Even out loud and quiet audio on export (EBU R128; re-encodes audio)." }),
+        ]),
+        makeToggle(Boolean(settings.normalizeAudio), (v) => savePatch({ normalizeAudio: v }), "Normalize audio volume"),
+      ]),
     ]),
 
-    // Performance & Filters
+    // 3. Filters & sites
     h("section", { class: "settings-card" }, [
-      h("h2", { text: "Performance & noise filters" }),
-      h("div", { class: "setting-row" }, [
-        h("div", { class: "setting-copy" }, [
-          h("strong", { id: "sf-conc-label", text: `Stream segment threads: ${settings.concurrency}` }),
-          h("span", { text: "Parallel HLS/DASH chunk downloads in standalone browser mode (1–16)." }),
-        ]),
-        h("input", {
-          type: "range",
-          min: "1",
-          max: "16",
-          value: String(settings.concurrency),
-          onInput: (e) => {
-            const val = Number(e.target.value);
-            settings.concurrency = val;
-            document.getElementById("sf-conc-label").textContent = `Stream segment threads: ${val}`;
-          },
-          onChange: (e) => savePatch({ concurrency: Number(e.target.value) }),
-        }),
-      ]),
-      h("div", { class: "setting-row" }, [
-        h("div", { class: "setting-copy" }, [
-          h("strong", { id: "sf-range-label", text: `HTTP Range Turbo connections: ${settings.httpRangeConnections || 4}` }),
-          h("span", { text: "Parallel byte-range connections for direct MP4/MKV/ZIP downloads (1–8)." }),
-        ]),
-        h("input", {
-          type: "range",
-          min: "1",
-          max: "8",
-          value: String(settings.httpRangeConnections || 4),
-          onInput: (e) => {
-            const val = Number(e.target.value);
-            settings.httpRangeConnections = val;
-            document.getElementById("sf-range-label").textContent = `HTTP Range Turbo connections: ${val}`;
-          },
-          onChange: (e) => savePatch({ httpRangeConnections: Number(e.target.value) }),
-        }),
-      ]),
-      h("div", { class: "setting-row" }, [
-        h("div", { class: "setting-copy" }, [
-          h("strong", { text: "Prefer GPU hardware acceleration (NVENC / QSV / AMF)" }),
-          h("span", { text: "Use GPU encoders when transcoding or precise-trimming via the FFmpeg Companion." }),
-        ]),
-        makeToggle(settings.preferHwAccel !== false, (v) => savePatch({ preferHwAccel: v }), "Hardware acceleration"),
-      ]),
-      h("div", { class: "setting-row" }, [
-        h("div", { class: "setting-copy" }, [
-          h("strong", { text: "EBU R128 loudness normalization" }),
-          h("span", { text: "Apply FFmpeg loudnorm filter to level audio volume consistently on export." }),
-        ]),
-        makeToggle(Boolean(settings.normalizeAudio), (v) => savePatch({ normalizeAudio: v }), "Loudness normalization"),
-      ]),
+      h("h2", { text: "Filters & sites" }),
       h("div", { class: "setting-row" }, [
         h("div", { class: "setting-copy" }, [
           h("strong", { text: "Minimum direct video size" }),
@@ -336,6 +280,7 @@ function render() {
           "select",
           {
             class: "select-compact",
+            "aria-label": "Minimum direct video size",
             onChange: (e) => savePatch({ minMediaSizeBytes: Number(e.target.value) }),
           },
           [
@@ -348,15 +293,15 @@ function render() {
       ]),
       h("div", { class: "setting-row" }, [
         h("div", { class: "setting-copy" }, [
-          h("strong", { text: "Ignore ad & tracker domains" }),
-          h("span", { text: "Keeps your media list clean by filtering known advertising video servers." }),
+          h("strong", { text: "Hide ad videos" }),
+          h("span", { text: "Skip videos loaded from common ad servers." }),
         ]),
-        makeToggle(settings.ignoreAdDomains, (v) => savePatch({ ignoreAdDomains: v }), "Ignore ad domains"),
+        makeToggle(settings.ignoreAdDomains, (v) => savePatch({ ignoreAdDomains: v }), "Hide ad videos"),
       ]),
       h("div", { class: "setting-row-col" }, [
         h("div", { class: "setting-copy" }, [
-          h("strong", { text: "Custom blocked domains" }),
-          h("span", { text: "One hostname per line (for example: ads.example.com)." }),
+          h("strong", { text: "Blocked sites" }),
+          h("span", { text: "Never detect media from these domains. One per line (example: ads.example.com)." }),
         ]),
         h("textarea", {
           class: "textarea-input",
@@ -373,8 +318,8 @@ function render() {
       ]),
       h("div", { class: "setting-row-col" }, [
         h("div", { class: "setting-copy" }, [
-          h("strong", { text: "Hidden hover-pill sites" }),
-          h("span", { text: "Sites where the floating Quick-Grab pill is hidden (media detection stays active)." }),
+          h("strong", { text: "Sites with hover button hidden" }),
+          h("span", { text: "Hide the hover Save button on these domains while keeping media detection active. One per line." }),
         ]),
         h("textarea", {
           class: "textarea-input",
@@ -392,169 +337,248 @@ function render() {
       ]),
     ]),
 
-    // Optional FFmpeg Native Companion
-    h("section", { class: "settings-card" }, [
-      h("div", { class: "setting-row" }, [
-        h("div", { class: "setting-copy" }, [
-          h("h2", { text: "Optional FFmpeg Companion (100% free)" }),
-          h("span", {
-            text: companion.available
-              ? `Connected — FFmpeg ${companion.ffmpegVersion || "detected"}${companion.hwEncoders?.length ? ` · GPU: ${companion.hwEncoders.join(", ")}` : ""}${companion.ytDlpAvailable ? ` · yt-dlp ${companion.ytDlpVersion}` : ""}.`
-              : "Not installed yet. Built-in pure-JS remuxing + bundled ffmpeg.wasm already handle MP4, M4A, MKV, MOV, WebM, GIF, MP3, FLAC, WAV, Opus, trimming, and loudnorm with zero install! Add the optional free native companion to unlock NVIDIA NVENC GPU encoding and files over 256 MB.",
-          }),
+    // 4. Local FFmpeg companion (optional)
+    h("details", { class: "settings-card settings-details", open: Boolean(companion.available) }, [
+      h("summary", {}, [
+        h("span", { text: "Local FFmpeg companion (optional)" }),
+        h("span", { class: "summary-meta" }, [
+          h("span", { text: companion.available ? "Connected" : "Not installed" }),
+          h("span", { class: "summary-chevron" }, [icon("chevronDown", 14)]),
         ]),
-        h(
-          "button",
-          {
-            class: "btn-ghost",
-            onClick: async () => {
-              if (chrome.permissions?.request) {
-                await chrome.permissions.request({ permissions: ["nativeMessaging"] }).catch(() => {});
-              }
-              const res = await sendMsg(MSG.CHECK_COMPANION);
-              if (res.companion) companion = res.companion;
-              toast(companion.available ? "Companion connected" : "Companion not found");
-              render();
-            },
-          },
-          [icon("refresh", 12), companion.permissionMissing ? "Enable & test" : "Re-test"]
-        ),
       ]),
-      h("div", { class: "setting-row-col" }, [
-        h("div", { class: "setting-copy" }, [
-          h("strong", { text: "Windows PowerShell installer (no admin required)" }),
-          h("span", { text: "Run inside the streamforge-extension folder:" }),
-        ]),
-        h("div", { class: "code-cmd", text: installCmd }),
-        h("div", { class: "inspector-actions" }, [
+      h("div", { class: "settings-details-body" }, [
+        h("div", { class: "setting-row" }, [
+          h("div", { class: "setting-copy" }, [
+            h("span", {
+              text: companion.available
+                ? `Connected: FFmpeg ${companion.ffmpegVersion || "detected"}${companion.hwEncoders?.length ? ` · GPU: ${companion.hwEncoders.join(", ")}` : ""}.`
+                : "Chrome's built-in FFmpeg already handles conversions, trimming, and audio extraction. Install the desktop companion only if you need GPU encoding or files over 256 MB.",
+            }),
+          ]),
           h(
             "button",
             {
-              class: "btn-primary",
+              class: "btn-ghost",
               onClick: async () => {
-                try {
-                  await navigator.clipboard.writeText(installCmd);
-                  toast("Copied installer command");
-                } catch {
-                  toast("Could not copy command");
+                if (chrome.permissions?.request) {
+                  await chrome.permissions.request({ permissions: ["nativeMessaging"] }).catch(() => {});
                 }
+                const res = await sendMsg(MSG.CHECK_COMPANION);
+                if (res.companion) companion = res.companion;
+                toast(companion.available ? "Companion connected" : "Companion not found");
+                render();
               },
             },
-            [icon("copy", 13), "Copy install command"]
+            [icon("refresh", 12), companion.permissionMissing ? "Enable & test" : "Re-test"]
           ),
         ]),
+        h("div", { class: "setting-row" }, [
+          h("div", { class: "setting-copy" }, [
+            h("strong", { text: "Download engine" }),
+            h("span", { text: "Choose whether to use the local companion when connected." }),
+          ]),
+          h(
+            "select",
+            {
+              class: "select-compact",
+              "aria-label": "Download engine",
+              onChange: (e) => savePatch({ preferredEngine: e.target.value }),
+            },
+            [
+              h("option", { value: "auto", selected: settings.preferredEngine === "auto", text: "Automatic" }),
+              h("option", { value: "browser", selected: settings.preferredEngine === "browser", text: "Browser only" }),
+              h("option", { value: "companion", selected: settings.preferredEngine === "companion", text: "Native FFmpeg" }),
+            ]
+          ),
+        ]),
+        h("div", { class: "setting-row" }, [
+          h("div", { class: "setting-copy" }, [
+            h("strong", { text: "Use GPU encoding (NVENC / QSV / AMF)" }),
+            h("span", { text: "Applies when converting or trimming through the desktop companion." }),
+          ]),
+          makeToggle(settings.preferHwAccel !== false, (v) => savePatch({ preferHwAccel: v }), "Use GPU encoding"),
+        ]),
+        h("div", { class: "setting-row-col" }, [
+          h("div", { class: "setting-copy" }, [
+            h("strong", { text: "Windows PowerShell setup (no admin required)" }),
+            h("span", {}, [
+              h("a", {
+                class: "settings-link",
+                href: "https://github.com/eric-rolph/streamforge/tree/main/companion",
+                target: "_blank",
+                rel: "noopener",
+                text: "Download the companion folder from GitHub",
+              }),
+              ", then run:",
+            ]),
+          ]),
+          h("div", { class: "code-cmd", text: installCmd }),
+          h("div", { class: "inspector-actions" }, [
+            h(
+              "button",
+              {
+                class: "btn-primary",
+                onClick: async () => {
+                  try {
+                    await navigator.clipboard.writeText(installCmd);
+                    toast("Copied command");
+                  } catch {
+                    toast("Could not copy command");
+                  }
+                },
+              },
+              [icon("copy", 13), "Copy command"]
+            ),
+          ]),
+        ]),
       ]),
     ]),
 
-    // Optional Permissions, Backup & Diagnostics
-    h("section", { class: "settings-card" }, [
-      h("h2", { text: "Optional permissions, backup & diagnostics" }),
-      h("div", { class: "setting-row" }, [
-        h("div", { class: "setting-copy" }, [
-          h("strong", { text: "Desktop notifications permission" }),
-          h("span", {
-            text: diagnostics?.optionalPermissions?.notifications
-              ? "Granted — completion alerts active."
-              : "Not granted (requested only when you opt in).",
+    // 5. Advanced & diagnostics
+    h("details", { class: "settings-card settings-details" }, [
+      h("summary", {}, [
+        h("span", { text: "Advanced & diagnostics" }),
+        h("span", { class: "summary-meta" }, [
+          h("span", { class: "summary-chevron" }, [icon("chevronDown", 14)]),
+        ]),
+      ]),
+      h("div", { class: "settings-details-body" }, [
+        h("div", { class: "setting-row" }, [
+          h("div", { class: "setting-copy" }, [
+            h("strong", { id: "sf-conc-label", text: `Stream parallel chunks: ${settings.concurrency}` }),
+            h("span", { text: "Simultaneous segment downloads for HLS and DASH streams." }),
+          ]),
+          h("input", {
+            type: "range",
+            min: "1",
+            max: "16",
+            value: String(settings.concurrency),
+            onInput: (e) => {
+              const val = Number(e.target.value);
+              settings.concurrency = val;
+              document.getElementById("sf-conc-label").textContent = `Stream parallel chunks: ${val}`;
+            },
+            onChange: (e) => savePatch({ concurrency: Number(e.target.value) }),
           }),
         ]),
-        h("button", {
-          class: "btn-ghost",
-          text: diagnostics?.optionalPermissions?.notifications ? "Granted" : "Allow alerts",
-          onClick: async () => {
-            if (chrome.permissions?.request) {
-              await chrome.permissions.request({ permissions: ["notifications"] }).catch(() => {});
-              await refreshDiagnostics();
-              render();
-            }
-          },
-        }),
-      ]),
-      h("div", { class: "diag-grid" }, [
-        h("div", { class: "diag-cell" }, [
-          h("div", { class: "k", text: "Version" }),
-          h("div", { class: "v", text: diagnostics?.version || "4.6.0" }),
+        h("div", { class: "setting-row" }, [
+          h("div", { class: "setting-copy" }, [
+            h("strong", { id: "sf-range-label", text: `Direct download connections: ${settings.httpRangeConnections || 4}` }),
+            h("span", { text: "Parallel byte-range connections for direct video files." }),
+          ]),
+          h("input", {
+            type: "range",
+            min: "1",
+            max: "8",
+            value: String(settings.httpRangeConnections || 4),
+            onInput: (e) => {
+              const val = Number(e.target.value);
+              settings.httpRangeConnections = val;
+              document.getElementById("sf-range-label").textContent = `Direct download connections: ${val}`;
+            },
+            onChange: (e) => savePatch({ httpRangeConnections: Number(e.target.value) }),
+          }),
         ]),
-        h("div", { class: "diag-cell" }, [
-          h("div", { class: "k", text: "Tracked tabs" }),
-          h("div", { class: "v", text: String(diagnostics?.trackedTabs ?? 0) }),
+        h("div", { class: "setting-row" }, [
+          h("div", { class: "setting-copy" }, [
+            h("strong", { text: "Stream large downloads to disk" }),
+            h("span", { text: "Write files over 48 MB directly to browser storage to keep memory usage low." }),
+          ]),
+          makeToggle(settings.useOpfsStreaming !== false, (v) => savePatch({ useOpfsStreaming: v }), "Stream large downloads to disk"),
         ]),
-        h("div", { class: "diag-cell" }, [
-          h("div", { class: "k", text: "Active DNR rules" }),
-          h("div", { class: "v", text: String(diagnostics?.activeDnrRules ?? 0) }),
+        h("div", { class: "setting-row" }, [
+          h("div", { class: "setting-copy" }, [
+            h("strong", { text: "Show raw stream segments" }),
+            h("span", { text: "List individual .ts and .m4s chunks in Media for debugging." }),
+          ]),
+          makeToggle(settings.showRawSegments, (v) => savePatch({ showRawSegments: v }), "Show raw stream segments"),
         ]),
-        h("div", { class: "diag-cell" }, [
-          h("div", { class: "k", text: "Storage used" }),
-          h("div", { class: "v", text: `${((diagnostics?.storageBytes || 0) / 1024).toFixed(1)} KB` }),
+        h("div", { class: "diag-grid" }, [
+          h("div", { class: "diag-cell" }, [
+            h("div", { class: "k", text: "Version" }),
+            h("div", { class: "v", text: version }),
+          ]),
+          h("div", { class: "diag-cell" }, [
+            h("div", { class: "k", text: "Tracked tabs" }),
+            h("div", { class: "v", text: String(diagnostics?.trackedTabs ?? 0) }),
+          ]),
+          h("div", { class: "diag-cell" }, [
+            h("div", { class: "k", text: "Active header rules" }),
+            h("div", { class: "v", text: String(diagnostics?.activeDnrRules ?? 0) }),
+          ]),
+          h("div", { class: "diag-cell" }, [
+            h("div", { class: "k", text: "Storage used" }),
+            h("div", { class: "v", text: `${((diagnostics?.storageBytes || 0) / 1024).toFixed(1)} KB` }),
+          ]),
         ]),
-      ]),
-      h("div", { class: "inspector-actions" }, [
-        h("button", {
-          class: "btn-ghost",
-          text: "Export settings JSON",
-          onClick: () => {
-            const blob = new Blob([JSON.stringify(settings, null, 2)], { type: "application/json" });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement("a");
-            a.href = url;
-            a.download = "streamforge-settings.json";
-            a.click();
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
-            toast("Exported settings");
-          },
-        }),
-        h("button", {
-          class: "btn-ghost",
-          text: "Import settings JSON",
-          onClick: () => {
-            const inp = document.createElement("input");
-            inp.type = "file";
-            inp.accept = ".json,application/json";
-            inp.addEventListener("change", async () => {
-              const f = inp.files?.[0];
-              if (!f) return;
-              try {
-                const parsed = JSON.parse(await f.text());
-                const clean = sanitizeImportedSettings(parsed);
-                if (!clean) {
-                  toast("Invalid settings JSON object");
-                  return;
+        h("div", { class: "inspector-actions" }, [
+          h("button", {
+            class: "btn-ghost",
+            text: "Export settings",
+            onClick: () => {
+              const blob = new Blob([JSON.stringify(settings, null, 2)], { type: "application/json" });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement("a");
+              a.href = url;
+              a.download = "streamforge-settings.json";
+              a.click();
+              setTimeout(() => URL.revokeObjectURL(url), 1000);
+              toast("Exported settings");
+            },
+          }),
+          h("button", {
+            class: "btn-ghost",
+            text: "Import settings",
+            onClick: () => {
+              const inp = document.createElement("input");
+              inp.type = "file";
+              inp.accept = ".json,application/json";
+              inp.addEventListener("change", async () => {
+                const f = inp.files?.[0];
+                if (!f) return;
+                try {
+                  const parsed = JSON.parse(await f.text());
+                  const clean = sanitizeImportedSettings(parsed);
+                  if (!clean) {
+                    toast("Invalid settings JSON object");
+                    return;
+                  }
+                  settings = { ...DEFAULT_SETTINGS, ...settings, ...clean };
+                  await savePatch(clean);
+                  render();
+                } catch {
+                  toast("Invalid JSON file");
                 }
-                settings = { ...DEFAULT_SETTINGS, ...settings, ...clean };
-                await savePatch(clean);
+              });
+              inp.click();
+            },
+          }),
+          h("button", {
+            class: "btn-ghost",
+            text: "Reset defaults",
+            onClick: async () => {
+              const res = await sendMsg(MSG.RESET_SETTINGS);
+              if (res.ok && res.settings) {
+                settings = res.settings;
+                applyTheme(settings.theme);
+                toast("Settings reset");
                 render();
-              } catch {
-                toast("Invalid JSON file");
               }
-            });
-            inp.click();
-          },
-        }),
-        h("button", {
-          class: "btn-ghost",
-          text: "Reset to defaults",
-          onClick: async () => {
-            const res = await sendMsg(MSG.RESET_SETTINGS);
-            if (res.ok && res.settings) {
-              settings = res.settings;
-              applyTheme(settings.theme);
-              toast("Settings reset");
-              render();
-            }
-          },
-        }),
+            },
+          }),
+        ]),
       ]),
     ]),
 
-    // Keyboard shortcuts & privacy
+    // 6. Shortcuts & privacy
     h("section", { class: "settings-card" }, [
-      h("h2", { text: "Keyboard shortcuts & privacy" }),
+      h("h2", { text: "Shortcuts & privacy" }),
       h("div", { class: "setting-row" }, [
-        h("span", { text: "Open Side Panel / Quick-download top stream" }),
+        h("span", { text: "Open Side Panel / Download top video" }),
         h("span", {}, [h("span", { class: "kbd", text: "Alt+Shift+D" }), "  ", h("span", { class: "kbd", text: "Alt+Shift+S" })]),
       ]),
       h("div", { class: "setting-row" }, [
-        h("span", { text: "Studio Monitor: Play/Pause · Set In · Set Out · Snap PNG" }),
+        h("span", { text: "Dashboard player: Play/Pause · In · Out · Snap PNG" }),
         h("span", {}, [
           h("span", { class: "kbd", text: "Space" }),
           " ",
@@ -567,7 +591,7 @@ function render() {
       ]),
       h("p", {
         style: "margin:0;font-size:12px;color:var(--text-secondary);",
-        text: "Privacy guarantee: StreamForge runs 100% locally in your browser with zero analytics, zero tracking, zero external servers, and zero DRM bypass.",
+        text: "StreamForge runs locally in Chrome. No accounts, analytics, external servers, or DRM bypass.",
       }),
     ])
   );

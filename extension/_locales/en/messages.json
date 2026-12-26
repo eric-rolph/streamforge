@@ -4,7 +4,7 @@
     "description": "Extension title shown in Chrome and the Web Store (<= 45 chars)"
   },
   "extDesc": {
-    "message": "100% free, zero-install video downloader: live video previews, HLS/DASH to MP4, built-in FFmpeg, trimmer & Follow-Page panel.",
+    "message": "Download web videos, HLS/DASH streams, audio, and subtitles locally in Chrome. Includes live previews, trimming, and FFmpeg.",
     "description": "Extension summary for the Chrome Web Store (<= 132 chars)"
   }
 }

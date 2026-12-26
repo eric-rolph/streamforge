@@ -195,7 +195,7 @@ try {
   await sideCdp.send("Log.enable");
 
   const diag0 = await ev(sideCdp, `new Promise(r => chrome.runtime.sendMessage({ type: "sf:get-diagnostics" }, r))`);
-  assert.equal(diag0?.diagnostics?.version, "4.6.0", `Expected 4.5.0, got ${diag0?.diagnostics?.version}`);
+  assert.equal(diag0?.diagnostics?.version, "4.6.1", `Expected 4.6.1, got ${diag0?.diagnostics?.version}`);
 
   // Wait for feed tabId & all 3 videos detected
   let feedTabId = null;

@@ -10,17 +10,39 @@
   if (window.__STREAMFORGE_BRIDGE_ACTIVE__) return;
   window.__STREAMFORGE_BRIDGE_ACTIVE__ = true;
 
-  const MEDIA_URL_RE = /\.(m3u8|mpd|mp4|m4v|webm|mkv|mov|mp3|m4a|aac|flac|opus|ogg|vtt|srt)(\?|#|$)/i;
+  const MEDIA_URL_RE =
+    /(\.(m3u8|mpd|mp4|m4v|webm|mkv|mov|mp3|m4a|aac|flac|opus|ogg|vtt|srt)(\?|#|$)|\(format=(m3u8|mpd)[^)]*\)|[?&](format|type|output)=(m3u8|hls|mpd|dash)(&|$)|mime_type=(video|audio)_mp4|\/video\/tos\/|dms\.licdn\.com\/playlist\/vid\/)/i;
+  const FAST_JSON_KEYWORDS = [
+    ".m3u8", ".mpd", "video_info", "video_versions", "playable_url",
+    "browser_native_", "mime_type=video_mp4", "video.twimg.com",
+    "fbcdn.net", "cdninstagram.com", "video.bsky.app", "v.redd.it",
+    "contentUrl", "hlsUrl", "dashUrl", "playbackUrl", "streamUrl",
+    "manifestUrl", "videoUrl", "base_url",
+  ];
   const MAX_MSE_BYTES_PER_TRACK = 250 * 1024 * 1024;
   const seenUrls = new Set();
+  const pendingUrls = [];
+  let contentReady = false;
 
-  let drmSeen = false;
-  let mseArmed = false;
+  let drmSeen = false, mseArmed = false, hooksInstalled = false;
+  let origSetMediaKeys = null, origAddSourceBuffer = null, origAppendBuffer = null;
+  const sbMeta = new WeakMap();
   let videoChunks = [];
   let audioChunks = [];
   let videoBytes = 0;
   let audioBytes = 0;
   let mseReportTimer = null;
+
+  function uninstallMseHooks() {
+    if (!hooksInstalled) return;
+    try {
+      if (origSetMediaKeys) HTMLMediaElement.prototype.setMediaKeys = origSetMediaKeys;
+      if (origAddSourceBuffer && window.MediaSource?.prototype) window.MediaSource.prototype.addSourceBuffer = origAddSourceBuffer;
+      if (origAppendBuffer && window.SourceBuffer?.prototype) window.SourceBuffer.prototype.appendBuffer = origAppendBuffer;
+    } catch { /* ignore */ }
+    origSetMediaKeys = origAddSourceBuffer = origAppendBuffer = null;
+    hooksInstalled = false;
+  }
 
   function post(kind, payload) {
     try {
@@ -36,6 +58,7 @@
     audioChunks = [];
     videoBytes = 0;
     audioBytes = 0;
+    uninstallMseHooks();
     post("mse-status", { armed: false, videoBytes: 0, audioBytes: 0, chunks: 0, blockedByDrm });
   }
 
@@ -71,7 +94,85 @@
       if (seenUrls.has(abs)) return;
       if (seenUrls.size > 300) return;
       seenUrls.add(abs);
+      if (!contentReady && pendingUrls.length < 150) pendingUrls.push(abs);
       post("url", { url: abs });
+    } catch {
+      // ignore
+    }
+  }
+
+  function extractMediaUrlsFromText(text) {
+    if (!text || typeof text !== "string" || text.length < 50 || text.length > 600000) return;
+    let hasHint = false;
+    for (let i = 0; i < FAST_JSON_KEYWORDS.length; i++) {
+      if (text.indexOf(FAST_JSON_KEYWORDS[i]) !== -1) {
+        hasHint = true;
+        break;
+      }
+    }
+    if (!hasHint) return;
+
+    const normalized = text.replace(/\\\//g, "/").replace(/\\u0026/gi, "&");
+    const urlRe = /https?:\/\/[^\s"'`<>\\)]+/gi;
+    const byNumericId = new Map(); // id -> { manifests: [], mp4s: [] }
+    const standalone = [];
+
+    let m;
+    let hits = 0;
+    while ((m = urlRe.exec(normalized)) !== null && hits < 150) {
+      let cand = m[0].replace(/[),;]+$/, "");
+      if (/^https?:\/\/([^/]*\.)?(youtube\.com|youtu\.be|googlevideo\.com|youtube-nocookie\.com)\b/i.test(cand)) continue;
+      if (/^https?:\/\/([^/]*\.)?(2mdn\.net|fwmrm\.net|innovid\.com|doubleclick\.net|googlesyndication\.com|spotxchange\.com|springserve\.com|teads\.tv|extremereach\.io|serving-sys\.com|flashtalking\.com|tremorhub\.com)\b/i.test(cand)) continue;
+      if (/\.(ts|m4s|cmfv|cmfa)(\?|$)/i.test(cand)) continue;
+      const isManifest =
+        /\.(m3u8|mpd)(\?|$)/i.test(cand) ||
+        /\(format=(m3u8|mpd)[^)]*\)/i.test(cand) ||
+        /[?&](format|type|output)=(m3u8|hls|mpd|dash)(&|$)/i.test(cand);
+      const isMp4 = /\.(mp4|m4v)(\?|$)/i.test(cand) || /mime_type=video_mp4/i.test(cand);
+      if (!isManifest && !isMp4) continue;
+      hits++;
+
+      const idMatch = /\/(\d{10,})\//.exec(cand);
+      if (idMatch) {
+        const key = idMatch[1];
+        let bucket = byNumericId.get(key);
+        if (!bucket) {
+          bucket = { manifests: [], mp4s: [] };
+          byNumericId.set(key, bucket);
+        }
+        if (isManifest) bucket.manifests.push(cand);
+        else bucket.mp4s.push(cand);
+      } else {
+        standalone.push(cand);
+      }
+    }
+
+    const scoreMp4 = (u) => {
+      if (/1080|hd|high/i.test(u)) return 4;
+      if (/720/i.test(u)) return 3;
+      if (/480|540/i.test(u)) return 2;
+      return 1;
+    };
+
+    for (const bucket of byNumericId.values()) {
+      if (bucket.manifests.length) {
+        for (const mu of new Set(bucket.manifests)) reportUrl(mu);
+      } else if (bucket.mp4s.length) {
+        bucket.mp4s.sort((a, b) => scoreMp4(b) - scoreMp4(a));
+        reportUrl(bucket.mp4s[0]);
+      }
+    }
+    for (const su of new Set(standalone)) reportUrl(su);
+  }
+
+  function scanHydrationScripts() {
+    try {
+      const scripts = document.querySelectorAll(
+        'script[type="application/json"], script[type="application/ld+json"], script#__NEXT_DATA__, script#__UNIVERSAL_DATA_FOR_REHYDRATION__'
+      );
+      for (const s of scripts) {
+        extractMediaUrlsFromText(s.textContent || "");
+      }
     } catch {
       // ignore
     }
@@ -82,8 +183,10 @@
     if (ev.source !== window || ev.data?.source !== "streamforge-content") return;
     const { cmd } = ev.data;
     if (cmd === "mse-enable") {
-      if (drmSeen) {
+      if (drmSeen || [...document.querySelectorAll("video")].some((v) => v.mediaKeys)) {
+        drmSeen = true;
         wipeMseBuffers(true);
+        post("drm", { detail: "EME MediaKeys" });
         return;
       }
       videoChunks = [];
@@ -91,9 +194,13 @@
       videoBytes = 0;
       audioBytes = 0;
       mseArmed = true;
+      installMseHooks();
       post("mse-status", { armed: true, videoBytes: 0, audioBytes: 0, chunks: 0, blockedByDrm: false });
     } else if (cmd === "mse-disable") {
       wipeMseBuffers(false);
+    } else if (cmd === "drm-detected") {
+      drmSeen = true;
+      wipeMseBuffers(true);
     } else if (cmd === "mse-export") {
       if (drmSeen) {
         wipeMseBuffers(true);
@@ -104,105 +211,59 @@
       const totalBytes = videoBytes + audioBytes;
       wipeMseBuffers(false);
       post("mse-export", { videoChunksB64: vB64, audioChunksB64: aB64, totalBytes });
+    } else if (cmd === "content-ready") {
+      contentReady = true;
+      const queued = pendingUrls.splice(0);
+      for (const u of queued) post("url", { url: u });
+    } else if (cmd === "rescan-bridge") {
+      seenUrls.clear();
+      pendingUrls.length = 0;
+      scanHydrationScripts();
     }
   });
 
-  // Passive DRM (EME) detection — immediately aborts & wipes MSE capture!
-  try {
-    const origSetMediaKeys = HTMLMediaElement.prototype.setMediaKeys;
-    if (typeof origSetMediaKeys === "function") {
-      HTMLMediaElement.prototype.setMediaKeys = function (mediaKeys) {
-        if (mediaKeys) {
-          drmSeen = true;
-          wipeMseBuffers(true);
-          post("drm", { detail: "EME MediaKeys" });
-        }
-        return origSetMediaKeys.apply(this, arguments);
-      };
-    }
-  } catch {
-    // ignore
-  }
-
-  // Passive MSE codec & opt-in non-DRM buffer observer
-  const sbMeta = new WeakMap();
-  try {
-    const origAddSourceBuffer = window.MediaSource?.prototype?.addSourceBuffer;
-    if (typeof origAddSourceBuffer === "function") {
-      window.MediaSource.prototype.addSourceBuffer = function (mimeType) {
-        const sb = origAddSourceBuffer.apply(this, arguments);
-        if (mimeType) {
-          const lower = String(mimeType).toLowerCase();
-          post("mse", { codec: String(mimeType) });
-          sbMeta.set(sb, lower.startsWith("audio/") ? "audio" : "video");
-        }
-        return sb;
-      };
-    }
-
-    const origAppendBuffer = window.SourceBuffer?.prototype?.appendBuffer;
-    if (typeof origAppendBuffer === "function") {
-      window.SourceBuffer.prototype.appendBuffer = function (data) {
-        if (mseArmed && !drmSeen && data) {
-          try {
-            const trackKind = sbMeta.get(this) || "video";
-            const view = ArrayBuffer.isView(data)
-              ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
-              : new Uint8Array(data);
-            const copy = new Uint8Array(view);
-            if (trackKind === "audio") {
-              if (audioBytes + copy.byteLength <= MAX_MSE_BYTES_PER_TRACK) {
-                audioChunks.push(copy);
-                audioBytes += copy.byteLength;
-              }
-            } else if (videoBytes + copy.byteLength <= MAX_MSE_BYTES_PER_TRACK) {
-              videoChunks.push(copy);
-              videoBytes += copy.byteLength;
-            }
-            scheduleMseStatus();
-          } catch {
-            // ignore clone errors
+  // Opt-in MSE & EME hooks — installed ONLY when user clicks MSE (zero startup monkey-patching)
+  function installMseHooks() {
+    if (hooksInstalled) return;
+    try {
+      origSetMediaKeys = HTMLMediaElement.prototype.setMediaKeys;
+      if (typeof origSetMediaKeys === "function") {
+        HTMLMediaElement.prototype.setMediaKeys = function (mediaKeys) {
+          if (mediaKeys) { drmSeen = true; wipeMseBuffers(true); post("drm", { detail: "EME MediaKeys" }); }
+          return (origSetMediaKeys || HTMLMediaElement.prototype.setMediaKeys).apply(this, arguments);
+        };
+      }
+      origAddSourceBuffer = window.MediaSource?.prototype?.addSourceBuffer || null;
+      if (typeof origAddSourceBuffer === "function") {
+        window.MediaSource.prototype.addSourceBuffer = function (mimeType) {
+          const sb = origAddSourceBuffer.apply(this, arguments);
+          if (mimeType) { post("mse", { codec: String(mimeType) }); sbMeta.set(sb, String(mimeType).toLowerCase().startsWith("audio/") ? "audio" : "video"); }
+          return sb;
+        };
+      }
+      origAppendBuffer = window.SourceBuffer?.prototype?.appendBuffer || null;
+      if (typeof origAppendBuffer === "function") {
+        window.SourceBuffer.prototype.appendBuffer = function (data) {
+          if (mseArmed && !drmSeen && data) {
+            try {
+              const view = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
+              const copy = new Uint8Array(view);
+              if (sbMeta.get(this) === "audio") {
+                if (audioBytes + copy.byteLength <= MAX_MSE_BYTES_PER_TRACK) { audioChunks.push(copy); audioBytes += copy.byteLength; }
+              } else if (videoBytes + copy.byteLength <= MAX_MSE_BYTES_PER_TRACK) { videoChunks.push(copy); videoBytes += copy.byteLength; }
+              scheduleMseStatus();
+            } catch { /* ignore */ }
           }
-        }
-        return origAppendBuffer.apply(this, arguments);
-      };
-    }
-  } catch {
-    // ignore
+          return origAppendBuffer.apply(this, arguments);
+        };
+      }
+      hooksInstalled = true;
+    } catch { uninstallMseHooks(); }
   }
 
-  // Passive fetch URL observer
-  try {
-    const origFetch = window.fetch;
-    if (typeof origFetch === "function") {
-      window.fetch = function (input) {
-        try {
-          const url = typeof input === "string" ? input : input?.url;
-          if (url) reportUrl(url);
-        } catch {
-          // ignore
-        }
-        return origFetch.apply(this, arguments);
-      };
-    }
-  } catch {
-    // ignore
-  }
-
-  // Passive XHR URL observer
-  try {
-    const origOpen = XMLHttpRequest.prototype.open;
-    if (typeof origOpen === "function") {
-      XMLHttpRequest.prototype.open = function (_method, url) {
-        try {
-          if (url) reportUrl(String(url));
-        } catch {
-          // ignore
-        }
-        return origOpen.apply(this, arguments);
-      };
-    }
-  } catch {
-    // ignore
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", scanHydrationScripts, { once: true });
+  } else {
+    scanHydrationScripts();
   }
 })();

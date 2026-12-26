@@ -4,7 +4,7 @@
     "description": "Extension title in French (<= 45 chars)"
   },
   "extDesc": {
-    "message": "Téléchargeur local gratuit : remuxage HLS/DASH pur JS, MP4 HEVC/H.264, Range Turbo, découpeur, DVR en direct et galerie.",
+    "message": "Téléchargeur vidéo 100% gratuit sans appli externe : aperçus vidéo, HLS/DASH en MP4, FFmpeg intégré, découpe et panneau latéral.",
     "description": "Extension summary in French (<= 132 chars)"
   }
 }

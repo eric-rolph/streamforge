@@ -1,5 +1,5 @@
 /**
- * StreamForge v4.1.1 Live Chrome 159 E2E Test Suite:
+ * StreamForge v4.5.0 Live Chrome 159 E2E Test Suite:
  *   1. Manifest Content-Length (~507 B) is NOT stored as video sizeBytes
  *   2. Wildcard-CORS CDN (rejecting Origin/Cookie with 403) auto-falls back cleanly
  *   3. X/Twitter-style blob: MSE <video> poster + tweetText + numeric video ID matching
@@ -368,9 +368,9 @@ try {
   await popupCdp.send("Runtime.enable");
   await new Promise((r) => setTimeout(r, 500));
 
-  // Verify version === 4.1.1
+  // Verify version === 4.5.0
   const diag0 = await ev(popupCdp, `new Promise((r) => chrome.runtime.sendMessage({ type: "sf:get-diagnostics" }, r))`);
-  assert.equal(diag0?.diagnostics?.version, "4.1.1", `Expected 4.1.1, got ${diag0?.diagnostics?.version}`);
+  assert.equal(diag0?.diagnostics?.version, "4.6.0", `Expected 4.5.0, got ${diag0?.diagnostics?.version}`);
 
   // 3) X/Twitter-style page test
   console.log("[3/7] Testing X/Twitter blob: MSE poster, tweetText & numeric ID matching...");

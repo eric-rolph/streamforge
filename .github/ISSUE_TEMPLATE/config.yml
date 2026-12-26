@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Support & Troubleshooting Guide (FAQ)
+    url: https://github.com/eric-rolph/streamforge/blob/main/SUPPORT.md
+    about: Common questions about detection, live previews, Follow-Page mode, hover pill restore, and optional companion setup.
+  - name: StreamForge Homepage
+    url: https://ericrolph.com/streamforge.html
+    about: Official product overview and links.
+  - name: Privacy Policy
+    url: https://streamforge-privacy.pages.dev/privacy.html
+    about: Read how StreamForge processes everything 100% locally in your browser.

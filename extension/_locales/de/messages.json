@@ -4,7 +4,7 @@
     "description": "Extension title in German (<= 45 chars)"
   },
   "extDesc": {
-    "message": "Kostenloser lokaler Medien-Downloader mit HLS/DASH-Remuxing, HEVC/H.264-MP4, Range Turbo, Trimmer, Live-DVR und Galerie-Tool.",
+    "message": "100% kostenloser Video-Downloader ohne Begleit-App: Live-Vorschau, HLS/DASH zu MP4, integriertes FFmpeg, Trimmer & Seitenpanel.",
     "description": "Extension summary in German (<= 132 chars)"
   }
 }

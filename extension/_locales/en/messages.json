@@ -4,7 +4,7 @@
     "description": "Extension title shown in Chrome and the Web Store (<= 45 chars)"
   },
   "extDesc": {
-    "message": "Free, local media downloader with pure-JS HLS/DASH remuxing, HEVC/H.264 MP4, Range Turbo, trimmer, live DVR, and gallery tools.",
+    "message": "100% free, zero-install video downloader: live video previews, HLS/DASH to MP4, built-in FFmpeg, trimmer & Follow-Page panel.",
     "description": "Extension summary for the Chrome Web Store (<= 132 chars)"
   }
 }

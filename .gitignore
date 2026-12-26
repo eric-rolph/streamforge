@@ -8,3 +8,6 @@ rsi_campaign*/
 Thumbs.db
 companion/com.streamforge.companion.json
 companion/streamforge-host.cmd
+release/cf-deploy.log
+release/CWS_SUBMISSION_GUIDE.md
+release/privacy-site/

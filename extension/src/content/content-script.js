@@ -27,12 +27,22 @@
     START_DOWNLOAD: "sf:start-download",
   };
 
+  const isTopFrame = window === window.top;
+  let contextInvalidated = false, observer = null, perfObserver = null, videoViewObserver = null, overlayHost = null, overlaySaveBtn = null;
+  function teardownIfInvalidated() {
+    if (contextInvalidated) return true;
+    try { if (chrome?.runtime?.id) return false; } catch { /* invalidated */ }
+    contextInvalidated = true;
+    try { observer?.disconnect(); perfObserver?.disconnect(); videoViewObserver?.disconnect(); overlayHost?.remove(); } catch { /* ignore */ }
+    overlayHost = null;
+    overlaySaveBtn = null;
+    return true;
+  }
   function send(type, payload = {}) {
+    if (teardownIfInvalidated()) return;
     try {
       chrome.runtime.sendMessage({ type, ...payload }).catch(() => {});
-    } catch {
-      // Extension context may have reloaded
-    }
+    } catch { teardownIfInvalidated(); }
   }
 
   function postToBridge(cmd, extra = {}) {
@@ -98,6 +108,15 @@
     "play video",
     "media player",
     "player",
+    "vimeo",
+    "dailymotion",
+    "brightcove",
+    "jw player",
+    "video.js",
+    "wistia",
+    "loom",
+    "iframe player",
+    "embedded player",
   ]);
 
   function cleanSingleLine(str, maxLen = 72) {
@@ -107,13 +126,65 @@
     return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
   }
 
+  function querySelectorAllDeep(selector, maxNodes = 4000) {
+    const results = [];
+    const seen = new Set();
+    let visited = 0;
+    const walk = (root) => {
+      if (!root || visited >= maxNodes) return;
+      let matched = [];
+      try {
+        matched = root.querySelectorAll(selector);
+      } catch {
+        return;
+      }
+      for (const el of matched) {
+        if (!seen.has(el)) {
+          seen.add(el);
+          results.push(el);
+        }
+      }
+      let all = [];
+      try {
+        all = root.querySelectorAll("*");
+      } catch {
+        return;
+      }
+      for (const el of all) {
+        if (++visited >= maxNodes) break;
+        if (el === overlayHost) continue;
+        if (el.shadowRoot) walk(el.shadowRoot);
+      }
+    };
+    walk(document);
+    return results;
+  }
+
+  function closestDeep(el, selector) {
+    let cur = el;
+    while (cur) {
+      if (cur.closest) {
+        const hit = cur.closest(selector);
+        if (hit) return hit;
+      }
+      const root = cur.getRootNode?.();
+      cur = root && root !== document && root.host ? root.host : null;
+    }
+    return null;
+  }
+
   function extractNearestPostTitle(video) {
     if (!video) return "";
     for (const attr of ["title", "aria-label"]) {
       const val = cleanSingleLine(video.getAttribute(attr) || "", 72);
       if (val && !GENERIC_VIDEO_LABELS.has(val.toLowerCase())) return val;
     }
-    const container = video.closest?.('article, [data-testid="tweet"], [role="article"], figure, section');
+    const shreddit = closestDeep(video, "shreddit-post[post-title]");
+    if (shreddit) {
+      const postTitle = cleanSingleLine(shreddit.getAttribute("post-title") || "", 72);
+      if (postTitle) return postTitle;
+    }
+    const container = closestDeep(video, 'article, [data-testid="tweet"], [role="article"], figure, section');
     if (container) {
       const tweetText = cleanSingleLine(container.querySelector('[data-testid="tweetText"]')?.textContent || "", 72);
       if (tweetText) {
@@ -124,7 +195,7 @@
         }
         return tweetText;
       }
-      for (const sel of ["h1", "h2", "h3", "figcaption"]) {
+      for (const sel of ['[itemprop="headline"]', 'h1[class*="headline" i]', "h1", "h2", "h3", "figcaption"]) {
         const text = cleanSingleLine(container.querySelector(sel)?.textContent || "", 72);
         if (text && !GENERIC_VIDEO_LABELS.has(text.toLowerCase())) return text;
       }
@@ -148,37 +219,162 @@
   }
 
   const reportedUrls = new Set();
+  const reportedPerfUrls = new Set();
+  const PERF_MEDIA_RE =
+    /(\.(m3u8|mpd|mp4|m4v|webm|mov|mp3|m4a|aac|flac|opus|ogg|vtt|srt)(\?|#|$)|\(format=(m3u8|mpd)[^)]*\)|[?&](format|type|output)=(m3u8|hls|mpd|dash)(&|$)|mime_type=(video|audio)_mp4|\/video\/tos\/|dms\.licdn\.com\/playlist\/vid\/|video\.twimg\.com\/|v\.redd\.it\/|video\.bsky\.app\/|fbcdn\.net\/.*\.mp4|cdninstagram\.com\/.*\.mp4)/i;
+
+  function reportPerfUrl(name) {
+    if (!name || !/^https?:/i.test(name) || reportedPerfUrls.has(name) || reportedPerfUrls.size >= 300) return false;
+    if (/\.(ts|m4s|cmfv|cmfa|png|jpg|jpeg|webp|gif|svg|css|js|woff2?)(\?|$)/i.test(name)) return false;
+    if (/^https?:\/\/([^/]*\.)?(youtube\.com|youtu\.be|googlevideo\.com|youtube-nocookie\.com)\b/i.test(name)) return false;
+    if (!PERF_MEDIA_RE.test(name)) return false;
+    reportedPerfUrls.add(name);
+    send(MSG.CONTENT_DETECTED_URL, { url: name });
+    return true;
+  }
+
+  function scanPerformanceResources() {
+    try {
+      let sent = 0;
+      for (const e of performance.getEntriesByType?.("resource") || []) {
+        if (sent >= 120) break;
+        if (reportPerfUrl(e?.name)) sent++;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const videoRatios = new WeakMap();
+  const observedVideos = new WeakSet();
+  let viewportReportTimer = null;
+
+  function ensureVideoViewObserver() {
+    if (videoViewObserver || typeof IntersectionObserver !== "function") return videoViewObserver;
+    try {
+      videoViewObserver = new IntersectionObserver(
+        (entries) => {
+          if (teardownIfInvalidated()) return;
+          for (const en of entries) {
+            videoRatios.set(en.target, Number(en.intersectionRatio) || 0);
+          }
+          scheduleViewportReport();
+        },
+        { threshold: [0, 0.25, 0.5, 0.75] }
+      );
+    } catch {
+      videoViewObserver = null;
+    }
+    return videoViewObserver;
+  }
+
+  function observeVideoVisibility(video) {
+    if (!video || observedVideos.has(video)) return;
+    const obs = ensureVideoViewObserver();
+    if (!obs) return;
+    try {
+      observedVideos.add(video);
+      obs.observe(video);
+    } catch {
+      // ignore
+    }
+  }
+
+  function buildVideoPosterEntry(video, meta) {
+    const rawPoster = absUrl(video.getAttribute("poster") || "") || tryGrabVideoThumbnail(video);
+    const postTitle = extractNearestPostTitle(video);
+    const videoSrc = absUrl(video.currentSrc || video.src || "");
+    const width = video.videoWidth || video.clientWidth || 0;
+    const height = video.videoHeight || video.clientHeight || 0;
+    const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+    if (!rawPoster && !postTitle && !videoSrc) return { rawPoster, postTitle, width, height, duration, entry: null };
+
+    const trackedRatio = videoRatios.get(video);
+    const inVpFallback = isVideoInViewport(video);
+    const visibleRatio = typeof trackedRatio === "number" ? trackedRatio : inVpFallback ? 1 : 0;
+    const inViewport = visibleRatio >= 0.25 || (trackedRatio === undefined && inVpFallback);
+    const isPlaying = Boolean(!video.paused && !video.ended && video.readyState >= 2);
+    return {
+      rawPoster,
+      postTitle,
+      width,
+      height,
+      duration,
+      entry: {
+        src: videoSrc,
+        poster: rawPoster || "",
+        title: postTitle || "",
+        width,
+        height,
+        duration,
+        visibleRatio: Number(visibleRatio.toFixed(2)),
+        inViewport,
+        isPlaying,
+        pageUrl: location.href,
+      },
+    };
+  }
+
+  function reportVideoPostersOnly() {
+    if (teardownIfInvalidated()) return;
+    const meta = getPageMeta();
+    const videoPosters = [];
+    const seen = new Set();
+    for (const video of querySelectorAllDeep("video")) {
+      observeVideoVisibility(video);
+      const { entry } = buildVideoPosterEntry(video, meta);
+      if (!entry) continue;
+      const key = `${entry.src}|${entry.poster}|${entry.title}|${entry.width}x${entry.height}`;
+      if (!seen.has(key) && videoPosters.length < 30) {
+        seen.add(key);
+        videoPosters.push(entry);
+      }
+    }
+    if (videoPosters.length) {
+      send(MSG.CONTENT_VIDEO_POSTERS, { entries: videoPosters, pageUrl: location.href });
+    }
+  }
+
+  function scheduleViewportReport() {
+    if (viewportReportTimer) return;
+    viewportReportTimer = setTimeout(() => {
+      viewportReportTimer = null;
+      reportVideoPostersOnly();
+    }, 180);
+  }
+
+  function onVideoPlaybackChange(ev) {
+    if (teardownIfInvalidated()) return;
+    if (ev?.target instanceof HTMLVideoElement) {
+      observeVideoVisibility(ev.target);
+      scheduleViewportReport();
+    }
+  }
+  document.addEventListener("play", onVideoPlaybackChange, true);
+  document.addEventListener("pause", onVideoPlaybackChange, true);
+  document.addEventListener("ended", onVideoPlaybackChange, true);
 
   function scanMediaElements() {
+    if (teardownIfInvalidated()) return;
     const meta = getPageMeta();
-    send(MSG.CONTENT_PAGE_META, { meta });
+    if (isTopFrame) send(MSG.CONTENT_PAGE_META, { meta });
+    scanPerformanceResources();
 
     const videoPosters = [];
     const seenPosters = new Set();
 
-    for (const video of document.querySelectorAll("video")) {
-      const rawPoster = absUrl(video.getAttribute("poster") || "") || tryGrabVideoThumbnail(video);
+    for (const video of querySelectorAllDeep("video")) {
+      if (video.mediaKeys) { send(MSG.CONTENT_DRM_DETECTED, { detail: "EME MediaKeys" }); postToBridge("drm-detected"); }
+      observeVideoVisibility(video);
+      const { rawPoster, postTitle, width, height, duration, entry } = buildVideoPosterEntry(video, meta);
       const poster = rawPoster || meta.poster;
-      const postTitle = extractNearestPostTitle(video);
-      const width = video.videoWidth || video.clientWidth || 0;
-      const height = video.videoHeight || video.clientHeight || 0;
-      const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
 
-      // Capture poster/title metadata for ALL <video> elements, including blob: MSE players (e.g. X/Twitter)
-      if (rawPoster || postTitle) {
-        const pKey = `${rawPoster}|${postTitle}|${width}x${height}`;
+      // Capture poster/title/src metadata for ALL <video> elements, including blob: MSE players
+      if (entry) {
+        const pKey = `${entry.src}|${entry.poster}|${entry.title}|${width}x${height}`;
         if (!seenPosters.has(pKey) && videoPosters.length < 30) {
           seenPosters.add(pKey);
-          videoPosters.push({
-            poster: rawPoster || "",
-            title: postTitle || "",
-            width,
-            height,
-            duration,
-            inViewport: isVideoInViewport(video),
-            isPlaying: Boolean(!video.paused && !video.ended && video.readyState >= 2),
-            pageUrl: location.href,
-          });
+          videoPosters.push(entry);
         }
       }
 
@@ -193,6 +389,8 @@
         const url = absUrl(raw);
         if (!url || reportedUrls.has(url)) continue;
         reportedUrls.add(url);
+        const frameSafeTitle =
+          !isTopFrame && GENERIC_VIDEO_LABELS.has(String(meta.title || "").toLowerCase()) ? "" : meta.title;
         send(MSG.CONTENT_MEDIA_ELEMENT, {
           element: {
             url,
@@ -201,7 +399,7 @@
             height,
             duration,
             poster,
-            title: postTitle || video.getAttribute("title") || video.getAttribute("aria-label") || meta.title,
+            title: postTitle || video.getAttribute("title") || video.getAttribute("aria-label") || frameSafeTitle,
           },
         });
       }
@@ -221,7 +419,7 @@
       }
     }
 
-    for (const audio of document.querySelectorAll("audio")) {
+    for (const audio of querySelectorAllDeep("audio")) {
       const srcs = new Set();
       if (audio.currentSrc) srcs.add(audio.currentSrc);
       if (audio.src) srcs.add(audio.src);
@@ -316,7 +514,7 @@
   function findLargestVideo() {
     let best = null;
     let bestArea = 0;
-    for (const v of document.querySelectorAll("video")) {
+    for (const v of querySelectorAllDeep("video")) {
       const rect = v.getBoundingClientRect();
       const area = rect.width * rect.height;
       if (area > bestArea) {
@@ -334,48 +532,110 @@
     }
     const video = findLargestVideo();
     if (!video) return { recording: false, error: "No <video> element found on this page." };
+    if (video.mediaKeys) return { recording: false, error: "DRM-protected video cannot be recorded." };
     const captureFn = video.captureStream || video.mozCaptureStream;
     if (typeof captureFn !== "function") {
       return { recording: false, error: "Video captureStream() is not supported on this element." };
     }
-    const stream = captureFn.call(video);
-    const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp9,opus")
-      ? "video/webm;codecs=vp9,opus"
-      : MediaRecorder.isTypeSupported("video/webm")
-        ? "video/webm"
-        : "";
-    recordedChunks = [];
-    const rec = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
-    rec.ondataavailable = (ev) => {
-      if (ev.data && ev.data.size > 0) recordedChunks.push(ev.data);
-    };
-    rec.onstop = () => {
-      const blob = new Blob(recordedChunks, { type: "video/webm" });
+    try {
+      const stream = captureFn.call(video);
+      const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp9,opus")
+        ? "video/webm;codecs=vp9,opus"
+        : MediaRecorder.isTypeSupported("video/webm")
+          ? "video/webm"
+          : "";
       recordedChunks = [];
-      activeRecorder = null;
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        const title = (document.title || "capture").replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").slice(0, 80);
-        send(MSG.CONTENT_RECORDER_SAVE, {
-          dataUrl: reader.result,
-          filename: `${title}_capture_${Date.now()}.webm`,
-          title: `${document.title || "Page"} (Recorded)`,
-          sizeBytes: blob.size,
-        });
+      const rec = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      rec.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) recordedChunks.push(ev.data);
       };
-      reader.readAsDataURL(blob);
-    };
-    rec.start(1000);
-    activeRecorder = rec;
-    return { recording: true };
+      rec.onstop = () => {
+        const blob = new Blob(recordedChunks, { type: "video/webm" });
+        recordedChunks = [];
+        activeRecorder = null;
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          const title = (document.title || "capture").replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").slice(0, 80);
+          send(MSG.CONTENT_RECORDER_SAVE, {
+            dataUrl: reader.result,
+            filename: `${title}_capture_${Date.now()}.webm`,
+            title: `${document.title || "Page"} (Recorded)`,
+            sizeBytes: blob.size,
+          });
+        };
+        reader.readAsDataURL(blob);
+      };
+      rec.start(1000);
+      activeRecorder = rec;
+      return { recording: true };
+    } catch (err) {
+      activeRecorder = null;
+      recordedChunks = [];
+      return { recording: false, error: err?.message || "Cannot record this video element." };
+    }
   }
 
   // --- Discreet Closed-Shadow Floating Quick-Grab Pill on hovered <video> ---
   let overlayDismissed = false;
   let overlayEnabled = true;
-  let overlayHost = null;
   let overlayHideTimer = null;
   let hoveredVideo = null;
+
+  function extractOverlayTokens(str) {
+    const tokens = new Set();
+    if (!str || typeof str !== "string" || str.startsWith("data:")) return tokens;
+    try {
+      const u = new URL(str);
+      for (const seg of u.pathname.split("/")) {
+        const stem = decodeURIComponent(seg).replace(/\.[a-z0-9]{2,5}$/i, "");
+        for (const part of stem.split(/[-_/.,?&=#]+/)) {
+          if (/^\d{8,}$/.test(part) || (part.length >= 6 && !/^(playlist|master|manifest|index|video|stream|media|poster|thumb|medium|large|amplify|amplify_video|ext_tw_video)$/i.test(part))) {
+            tokens.add(part.toLowerCase());
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return tokens;
+  }
+
+  function matchItemForVideo(video, items) {
+    const candidates = (items || []).filter((it) => !it.isRawSegment && !it.isDrm && it.kind !== "subtitle");
+    if (!candidates.length) return null;
+    if (!video) return candidates[0];
+
+    const vSrc = absUrl(video.currentSrc || video.src || "");
+    if (vSrc) {
+      const cleanSrc = vSrc.split("#")[0];
+      const bySrc = candidates.find((it) => (it.url || "").split("#")[0] === cleanSrc);
+      if (bySrc) return bySrc;
+    }
+
+    const poster = absUrl(video.getAttribute("poster") || "");
+    if (poster) {
+      const pTokens = extractOverlayTokens(poster);
+      if (pTokens.size) {
+        const byTok = candidates.find((it) => {
+          const iTokens = extractOverlayTokens(it.url);
+          for (const t of pTokens) if (iTokens.has(t)) return true;
+          return false;
+        });
+        if (byTok) return byTok;
+      }
+    }
+
+    const postTitle = extractNearestPostTitle(video).toLowerCase();
+    if (postTitle) {
+      const byTitle = candidates.find((it) => String(it.title || "").toLowerCase() === postTitle);
+      if (byTitle) return byTitle;
+    }
+
+    return candidates[0];
+  }
+
+  let lastOverlayLabelVideo = null;
+  let lastOverlayLabelTs = 0;
 
   function buildOverlay() {
     if (overlayHost) return overlayHost;
@@ -419,20 +679,23 @@
     const saveBtn = document.createElement("button");
     saveBtn.className = "save";
     saveBtn.textContent = "Save";
+    overlaySaveBtn = saveBtn;
     saveBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       e.preventDefault();
+      if (teardownIfInvalidated()) return;
+      const targetVideo = hoveredVideo;
       chrome.runtime.sendMessage({ type: MSG.GET_STATE }, (res) => {
-        if (chrome.runtime.lastError) return;
+        if (chrome.runtime.lastError || teardownIfInvalidated()) return;
         const items = res?.state?.tabItems || [];
-        const top = items.find((it) => !it.isRawSegment && !it.isDrm && it.kind !== "subtitle");
-        if (top) {
+        const picked = matchItemForVideo(targetVideo, items);
+        if (picked) {
           saveBtn.textContent = "Queued";
           send(MSG.START_DOWNLOAD, {
-            item: top,
-            format: top.kind === "audio" ? "m4a" : "mp4",
+            item: picked,
+            format: picked.kind === "audio" || picked.isAudioOnly ? "m4a" : "mp4",
           });
-          setTimeout(() => (saveBtn.textContent = "Save"), 1800);
+          setTimeout(() => (saveBtn.textContent = picked.resolution ? `Save ${picked.resolution}` : "Save"), 1800);
         } else {
           send(MSG.OPEN_DASHBOARD);
         }
@@ -472,6 +735,23 @@
     return host;
   }
 
+  function refreshOverlaySaveLabel(video) {
+    if (!overlaySaveBtn || teardownIfInvalidated()) return;
+    const now = Date.now();
+    if (video === lastOverlayLabelVideo && now - lastOverlayLabelTs < 1500) return;
+    lastOverlayLabelVideo = video;
+    lastOverlayLabelTs = now;
+    try {
+      chrome.runtime.sendMessage({ type: MSG.GET_STATE }, (res) => {
+        if (chrome.runtime.lastError || teardownIfInvalidated() || hoveredVideo !== video || !overlaySaveBtn) return;
+        const picked = matchItemForVideo(video, res?.state?.tabItems || []);
+        overlaySaveBtn.textContent = picked?.resolution ? `Save ${picked.resolution}` : "Save";
+      });
+    } catch {
+      // ignore
+    }
+  }
+
   function positionOverlayForVideo(video) {
     if (!overlayEnabled || overlayDismissed) return;
     const rect = video.getBoundingClientRect();
@@ -481,6 +761,7 @@
     host.style.left = `${Math.max(8, rect.right - 220)}px`;
     host.style.display = "block";
     hoveredVideo = video;
+    refreshOverlaySaveLabel(video);
   }
 
   function scheduleHideOverlay() {
@@ -491,16 +772,46 @@
     }, 900);
   }
 
+  let lastHoverCheckTs = 0;
+  function findVideoAtPoint(x, y) {
+    try {
+      const stack = document.elementsFromPoint?.(x, y) || [];
+      for (const el of stack) {
+        if (el instanceof HTMLVideoElement) return el;
+      }
+    } catch { /* ignore */ }
+    for (const v of querySelectorAllDeep("video")) {
+      const r = v.getBoundingClientRect();
+      if (r.width >= 240 && r.height >= 140 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+        return v;
+      }
+    }
+    return null;
+  }
+
   document.addEventListener(
     "mouseover",
     (ev) => {
+      if (teardownIfInvalidated()) return;
       if (!overlayEnabled || overlayDismissed) return;
       const target = ev.target;
       if (target instanceof HTMLVideoElement) {
         if (overlayHideTimer) clearTimeout(overlayHideTimer);
         positionOverlayForVideo(target);
+        return;
+      }
+      if (overlayHost && (target === overlayHost || overlayHost.contains(target))) return;
+      const now = Date.now();
+      if (now - lastHoverCheckTs < 120) return;
+      lastHoverCheckTs = now;
+      const hitVideo = findVideoAtPoint(ev.clientX, ev.clientY);
+      if (hitVideo) {
+        if (overlayHideTimer) clearTimeout(overlayHideTimer);
+        positionOverlayForVideo(hitVideo);
       } else if (hoveredVideo && !hoveredVideo.contains(target)) {
-        scheduleHideOverlay();
+        const r = hoveredVideo.getBoundingClientRect();
+        const inside = ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom;
+        if (!inside) scheduleHideOverlay();
       }
     },
     true
@@ -512,7 +823,7 @@
       if (chrome.runtime.lastError) return;
       const s = res?.state?.settings;
       if (s?.floatingOverlay === false) overlayEnabled = false;
-      const blocked = (s?.blacklistDomains || []).some(
+      const blocked = [...(s?.hiddenOverlayDomains || []), ...(s?.blacklistDomains || [])].some(
         (d) => location.hostname === d || location.hostname.endsWith("." + d)
       );
       if (blocked) overlayDismissed = true;
@@ -543,36 +854,74 @@
     }
   });
 
+  document.addEventListener("encrypted", () => {
+    if (!teardownIfInvalidated()) { send(MSG.CONTENT_DRM_DETECTED, { detail: "EME Encrypted" }); postToBridge("drm-detected"); }
+  }, true);
+  try {
+    if (typeof PerformanceObserver === "function") {
+      perfObserver = new PerformanceObserver((list) => {
+        if (!teardownIfInvalidated()) for (const entry of list.getEntries()) reportPerfUrl(entry?.name);
+      });
+      perfObserver.observe({ type: "resource", buffered: true });
+    }
+  } catch { /* ignore */ }
+  // Flush any early page-bridge URLs captured between document_start and document_idle
+  postToBridge("content-ready");
+
   // Handle commands from Service Worker / UI
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === "sf:trigger-rescan") {
       reportedUrls.clear();
+      reportedPerfUrls.clear();
       scanMediaElements();
-      sendResponse({ ok: true });
+      postToBridge("rescan-bridge");
+      if (isTopFrame) sendResponse({ ok: true });
       return false;
     }
     if (msg?.type === "sf:scan-gallery") {
+      if (!isTopFrame) return false;
       sendResponse({ ok: true, items: scanGallery(msg.minPx || 200) });
       return false;
     }
     if (msg?.type === "sf:toggle-page-recorder") {
+      const hasLocal = Boolean(activeRecorder || findLargestVideo());
+      if (!isTopFrame) {
+        if (!hasLocal) return false;
+        sendResponse(togglePageRecorder());
+        return false;
+      }
+      if (!hasLocal && document.querySelector("iframe")) {
+        setTimeout(() => sendResponse(togglePageRecorder()), 70);
+        return true;
+      }
       sendResponse(togglePageRecorder());
       return false;
     }
     if (msg?.type === "sf:get-page-recorder-state") {
-      sendResponse({ recording: Boolean(activeRecorder && activeRecorder.state === "recording") });
+      const isRec = Boolean(activeRecorder && activeRecorder.state === "recording");
+      const hasLocal = Boolean(activeRecorder || findLargestVideo());
+      if (!isTopFrame) {
+        if (!hasLocal) return false;
+        sendResponse({ recording: isRec });
+        return false;
+      }
+      if (!hasLocal && document.querySelector("iframe")) {
+        setTimeout(() => sendResponse({ recording: isRec }), 70);
+        return true;
+      }
+      sendResponse({ recording: isRec });
       return false;
     }
     if (msg?.type === "sf:toggle-mse-capture") {
       const next = msg.action === "enable" ? true : msg.action === "disable" ? false : !mseArmedLocal;
       mseArmedLocal = next;
       postToBridge(next ? "mse-enable" : "mse-disable");
-      sendResponse({ ok: true, armed: next });
+      if (isTopFrame) sendResponse({ ok: true, armed: next });
       return false;
     }
     if (msg?.type === "sf:export-mse-capture") {
       postToBridge("mse-export");
-      sendResponse({ ok: true });
+      if (isTopFrame) sendResponse({ ok: true });
       return false;
     }
     return false;
@@ -590,7 +939,8 @@
     scanMediaElements();
   });
   let scanTimer = null;
-  const observer = new MutationObserver(() => {
+  observer = new MutationObserver(() => {
+    if (teardownIfInvalidated()) return;
     if (location.href !== lastHref) {
       lastHref = location.href;
       scanMediaElements();

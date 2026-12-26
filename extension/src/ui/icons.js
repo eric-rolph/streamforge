@@ -137,6 +137,10 @@ const PATHS = {
   zap: [
     ["path", { d: "M13 2 4 14h7l-1 8 10-12h-7l0-8z" }],
   ],
+  eye: [
+    ["path", { d: "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z" }],
+    ["circle", { cx: "12", cy: "12", r: "3" }],
+  ],
 };
 
 export function icon(name, size = 15, className = "") {

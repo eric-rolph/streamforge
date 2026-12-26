@@ -1,5 +1,5 @@
 export const APP_NAME = "StreamForge";
-export const APP_VERSION = "4.1.1";
+export const APP_VERSION = "4.6.0";
 export const COMPANION_HOST_NAME = "com.streamforge.companion";
 
 export const DEFAULT_SETTINGS = {
@@ -17,8 +17,11 @@ export const DEFAULT_SETTINGS = {
   minGalleryImagePx: 200,
   ignoreAdDomains: true,
   blacklistDomains: [],
+  hiddenOverlayDomains: [],
   notifications: true,
   showRawSegments: false,
+  autoplayThumbnails: true,
+  followPageScroll: true,
   autoDownloadSubtitles: false,
   saveFolderPrefix: "StreamForge",
 };
@@ -47,6 +50,19 @@ export const AD_DOMAIN_PATTERNS = [
   "exoclick.com",
   "juicyads.com",
   "trafficjunky.net",
+  "2mdn.net",
+  "imasdk.googleapis.com",
+  "fwmrm.net",
+  "innovid.com",
+  "spotxchange.com",
+  "spotx.tv",
+  "springserve.com",
+  "extremereach.io",
+  "serving-sys.com",
+  "flashtalking.com",
+  "teads.tv",
+  "tremorhub.com",
+  "vidoomy.com",
 ];
 
 export const DRM_SYSTEM_UUIDS = {
@@ -82,6 +98,7 @@ export const MSG = {
   CLEAR_TAB_MEDIA: "sf:clear-tab-media",
   REMOVE_MEDIA_ITEM: "sf:remove-media-item",
   RESCAN_TAB: "sf:rescan-tab",
+  RELOAD_TAB: "sf:reload-tab",
   PARSE_MANIFEST: "sf:parse-manifest",
   START_DOWNLOAD: "sf:start-download",
   PAUSE_DOWNLOAD: "sf:pause-download",
@@ -113,6 +130,7 @@ export const MSG = {
   IMPORT_SETTINGS: "sf:import-settings",
   PREVIEW_HLS_CLIP: "sf:preview-hls-clip",
   GENERATE_THUMBNAIL: "sf:generate-thumbnail",
+  THUMB_FETCH_BYTES: "sf:thumb-fetch-bytes",
   FETCH_SUBTITLE_PREVIEW: "sf:fetch-subtitle-preview",
   OFFSCREEN_CLEANUP_OPFS: "sf:offscreen-cleanup-opfs",
 

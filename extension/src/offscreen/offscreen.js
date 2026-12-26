@@ -6,7 +6,7 @@ import { parseHlsManifest } from "../core/hls-parser.js";
 import { remuxSegmentsToMp4, remuxTsToMp4 } from "../core/mp4-muxer.js";
 import { compressChunkStates, downloadHttpRange } from "../core/range-downloader.js";
 import { mergeVttSegments, convertSubtitle } from "../core/subtitle-converter.js";
-import { mergeTracksWithFfmpegWasm, needsWasmPostProcess, runFfmpegWasm } from "./ffmpeg-wasm-runner.js";
+import { concatBuffersWithFfmpegWasm, mergeTracksWithFfmpegWasm, needsWasmPostProcess, runFfmpegWasm } from "./ffmpeg-wasm-runner.js";
 
 /**
  * StreamForge v2.0 Offscreen Download & Pure-JS Remuxing Engine.
@@ -27,6 +27,80 @@ const OPFS_SPILL_THRESHOLD = 48 * 1024 * 1024;
 
 function emit(type, payload) {
   chrome.runtime.sendMessage({ type, ...payload }).catch(() => {});
+}
+
+async function capturePosterFromBlobUrl(blobUrl, timeoutMs = 1500) {
+  if (!blobUrl || typeof document === "undefined") return "";
+  const video = document.createElement("video");
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = "auto";
+  video.src = blobUrl;
+
+  const waitEvent = (evName, ms) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error(`Poster ${evName} timeout`));
+      }, ms);
+      const onDone = () => {
+        cleanup();
+        resolve();
+      };
+      const onErr = () => {
+        cleanup();
+        reject(new Error("Poster decode failed"));
+      };
+      const cleanup = () => {
+        clearTimeout(timer);
+        video.removeEventListener(evName, onDone);
+        video.removeEventListener("error", onErr);
+      };
+      video.addEventListener(evName, onDone, { once: true });
+      video.addEventListener("error", onErr, { once: true });
+    });
+
+  try {
+    await waitEvent("loadeddata", timeoutMs);
+    const vw = video.videoWidth || 0;
+    const vh = video.videoHeight || 0;
+    if (!vw || !vh) return "";
+    const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+    if (dur > 0.3) {
+      try {
+        video.currentTime = Math.min(0.4, dur * 0.1);
+        await waitEvent("seeked", 400);
+      } catch {
+        // Use frame 0
+      }
+    }
+    const targetW = Math.min(180, vw);
+    const targetH = Math.max(48, Math.min(180, Math.round((vh / vw) * targetW)));
+    const canvas = document.createElement("canvas");
+    canvas.width = targetW;
+    canvas.height = targetH;
+    canvas.getContext("2d").drawImage(video, 0, 0, targetW, targetH);
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.72);
+    return dataUrl && dataUrl.length >= 100 && dataUrl.length <= 24000 ? dataUrl : "";
+  } catch {
+    return "";
+  } finally {
+    try {
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function emitJobComplete(jobId, config, payload) {
+  let poster = "";
+  if (!config?.hasPoster && payload?.blobUrl && /^video\//i.test(payload.mime || "")) {
+    poster = await capturePosterFromBlobUrl(payload.blobUrl, 1500);
+  }
+  emit(MSG.OFFSCREEN_JOB_COMPLETE, poster ? { jobId, ...payload, poster } : { jobId, ...payload });
 }
 
 function concatUint8Arrays(chunks) {
@@ -226,9 +300,42 @@ function makeProgressTracker(jobId, totalSegments) {
   };
 }
 
+async function fetchTextWithUrl(url, { signal, retries = 3 } = {}) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await fetchWithCredentialsFallback(url, { signal });
+      if (!res.ok) {
+        const httpErr = new Error(`HTTP ${res.status} for ${url}`);
+        httpErr.status = res.status;
+        throw httpErr;
+      }
+      return { text: await res.text(), finalUrl: res.url || url };
+    } catch (err) {
+      if (err?.name === "AbortError" || signal?.aborted) throw err;
+      lastErr = err;
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, 300 * Math.pow(2, attempt)));
+      }
+    }
+  }
+  throw lastErr || new Error(`Failed to fetch ${url}`);
+}
+
+function stripHlsAdSegments(segments) {
+  if (!Array.isArray(segments) || !segments.length) return [];
+  const hasContent = segments.some((s) => !s.isAd);
+  const hasAds = segments.some((s) => s.isAd);
+  return hasContent && hasAds ? segments.filter((s) => !s.isAd) : segments;
+}
+
+function mapKeyOf(map) {
+  return map?.uri ? `${map.uri}|${map.byteRange?.start ?? ""}|${map.byteRange?.end ?? ""}` : "";
+}
+
 async function fetchHlsMediaSegments(url, state, concurrency, progress, getKey, { trimStartSec = null, trimEndSec = null, stateOffset = 0 } = {}) {
-  const manifestText = await fetchWithRetry(url, { signal: state.abort.signal, asText: true });
-  const parsed = parseHlsManifest(manifestText, url);
+  const { text: manifestText, finalUrl } = await fetchTextWithUrl(url, { signal: state.abort.signal });
+  const parsed = parseHlsManifest(manifestText, finalUrl);
   if (parsed.kind === "master") {
     const top = parsed.variants[0];
     if (!top) throw new Error("Empty HLS master playlist");
@@ -241,16 +348,29 @@ async function fetchHlsMediaSegments(url, state, concurrency, progress, getKey, 
     throw new Error("HLS playlist contains no media segments");
   }
 
-  const targetSegments = trimSegmentList(parsed.segments, trimStartSec, trimEndSec);
+  const contentSegments = stripHlsAdSegments(parsed.segments);
+  const targetSegments = trimSegmentList(contentSegments, trimStartSec, trimEndSec);
 
-  // Fetch init map if fMP4
+  // Fetch every distinct init map referenced by targetSegments (supports multi-map fMP4 discontinuities)
+  const mapSpecs = new Map();
+  for (const seg of targetSegments) {
+    const mk = mapKeyOf(seg.map);
+    if (mk && !mapSpecs.has(mk)) mapSpecs.set(mk, seg.map);
+  }
+  if (!mapSpecs.size) {
+    const fallbackMap = contentSegments.find((s) => s.map?.uri)?.map || parsed.segments.find((s) => s.map?.uri)?.map;
+    if (fallbackMap?.uri) mapSpecs.set(mapKeyOf(fallbackMap), fallbackMap);
+  }
+
+  const mapBuffers = new Map();
   let initBytes = null;
-  const firstMap = targetSegments.find((s) => s.map?.uri)?.map || parsed.segments.find((s) => s.map?.uri)?.map;
-  if (firstMap?.uri) {
-    initBytes = await fetchWithRetry(firstMap.uri, {
+  for (const [mk, spec] of mapSpecs.entries()) {
+    const bytes = await fetchWithRetry(spec.uri, {
       signal: state.abort.signal,
-      byteRange: firstMap.byteRange,
+      byteRange: spec.byteRange,
     });
+    mapBuffers.set(mk, bytes);
+    if (!initBytes) initBytes = bytes;
   }
 
   const segEntries = await runConcurrentPool(
@@ -267,12 +387,35 @@ async function fetchHlsMediaSegments(url, state, concurrency, progress, getKey, 
         bytes = await decryptAes128Segment(bytes, keyBytes, seg.key.iv || seg.sequence);
       }
       progress.addSegment(bytes.byteLength);
-      return { bytes, discontinuity: Boolean(seg.discontinuity) };
+      return { bytes, discontinuity: Boolean(seg.discontinuity), mapKey: mapKeyOf(seg.map) };
     },
     (idx, st) => progress.setState(stateOffset + idx, st)
   );
 
-  return { container: parsed.container, initBytes, segEntries, segBuffers: segEntries.map((e) => e.bytes) };
+  return { container: parsed.container, initBytes, mapBuffers, segEntries, segBuffers: segEntries.map((e) => e.bytes) };
+}
+
+async function assembleFmp4Stream(res, state) {
+  if (!res.mapBuffers || res.mapBuffers.size <= 1) {
+    return concatFmp4Segments(res.initBytes, res.segBuffers);
+  }
+  const groups = [];
+  for (const entry of res.segEntries) {
+    const key = entry.mapKey || "";
+    const last = groups[groups.length - 1];
+    if (last && last.key === key) {
+      last.segs.push(entry.bytes);
+    } else {
+      groups.push({ key, segs: [entry.bytes] });
+    }
+  }
+  if (groups.length <= 1) {
+    const g = groups[0];
+    return concatFmp4Segments(res.mapBuffers.get(g?.key) || res.initBytes, g ? g.segs : res.segBuffers);
+  }
+  const groupBuffers = groups.map((g) => concatFmp4Segments(res.mapBuffers.get(g.key) || res.initBytes, g.segs));
+  const concatted = await concatBuffersWithFfmpegWasm(groupBuffers, { format: "mp4" }, { signal: state.abort.signal });
+  return concatted.bytes;
 }
 
 async function emitFinalOutput(jobId, outputBytes, defaultMime, config, state) {
@@ -301,7 +444,7 @@ async function emitFinalOutput(jobId, outputBytes, defaultMime, config, state) {
     useOpfs: config.useOpfs !== false,
     jobId,
   });
-  emit(MSG.OFFSCREEN_JOB_COMPLETE, { jobId, blobUrl, sizeBytes, mime: finalMime });
+  await emitJobComplete(jobId, config, { blobUrl, sizeBytes, mime: finalMime });
 }
 
 async function executeFfmpegWasmJob(jobId, config, state) {
@@ -323,13 +466,14 @@ async function executeHlsVod(jobId, config, state) {
   const trimEndSec = !useWasmTrim && typeof config.trimEndSec === "number" ? config.trimEndSec : null;
   const getKey = makeKeyFetcher(state.abort.signal);
 
-  const mainText = await fetchWithRetry(config.url, { signal: state.abort.signal, asText: true });
-  let mainParsed = parseHlsManifest(mainText, config.url);
-  let mainUrl = config.url;
+  const { text: mainText, finalUrl: mainFinalUrl } = await fetchTextWithUrl(config.url, { signal: state.abort.signal });
+  let mainParsed = parseHlsManifest(mainText, mainFinalUrl);
+  let mainUrl = mainFinalUrl;
   if (mainParsed.kind === "master") {
-    mainUrl = mainParsed.variants[0]?.url || config.url;
-    const subText = await fetchWithRetry(mainUrl, { signal: state.abort.signal, asText: true });
-    mainParsed = parseHlsManifest(subText, mainUrl);
+    mainUrl = mainParsed.variants[0]?.url || mainFinalUrl;
+    const { text: subText, finalUrl: subFinalUrl } = await fetchTextWithUrl(mainUrl, { signal: state.abort.signal });
+    mainParsed = parseHlsManifest(subText, subFinalUrl);
+    mainUrl = subFinalUrl;
   }
   if (mainParsed.isDrm) {
     throw new Error(`DRM protected stream (${mainParsed.drmSchemes.join(", ")}). Cannot download.`);
@@ -338,20 +482,21 @@ async function executeHlsVod(jobId, config, state) {
   let hasSeparateAudio = Boolean(config.audioUrl && !config.audioOnly);
   if (config.audioUrl && config.audioOnly) {
     mainUrl = config.audioUrl;
-    const aText = await fetchWithRetry(mainUrl, { signal: state.abort.signal, asText: true });
-    mainParsed = parseHlsManifest(aText, mainUrl);
+    const { text: aText, finalUrl: aFinalUrl } = await fetchTextWithUrl(mainUrl, { signal: state.abort.signal });
+    mainParsed = parseHlsManifest(aText, aFinalUrl);
+    mainUrl = aFinalUrl;
     hasSeparateAudio = false;
   }
 
-  const trimmedMain = trimSegmentList(mainParsed.segments, trimStartSec, trimEndSec);
+  const trimmedMain = trimSegmentList(stripHlsAdSegments(mainParsed.segments), trimStartSec, trimEndSec);
   let totalSegs = trimmedMain.length;
   let mainSegOffset = totalSegs;
 
   if (hasSeparateAudio) {
     try {
-      const aText = await fetchWithRetry(config.audioUrl, { signal: state.abort.signal, asText: true });
-      const aParsed = parseHlsManifest(aText, config.audioUrl);
-      const trimmedAud = trimSegmentList(aParsed.segments, trimStartSec, trimEndSec);
+      const { text: aText, finalUrl: aFinalUrl } = await fetchTextWithUrl(config.audioUrl, { signal: state.abort.signal });
+      const aParsed = parseHlsManifest(aText, aFinalUrl);
+      const trimmedAud = trimSegmentList(stripHlsAdSegments(aParsed.segments), trimStartSec, trimEndSec);
       totalSegs += trimmedAud.length;
     } catch {
       hasSeparateAudio = false;
@@ -381,14 +526,26 @@ async function executeHlsVod(jobId, config, state) {
 
   let outputBytes;
   if (videoRes.container === "fmp4" || audioRes?.container === "fmp4") {
-    outputBytes = audioRes
-      ? muxFmp4Tracks({
-          videoInit: videoRes.initBytes,
-          videoSegments: videoRes.segBuffers,
-          audioInit: audioRes.initBytes,
-          audioSegments: audioRes.segBuffers,
-        })
-      : concatFmp4Segments(videoRes.initBytes, videoRes.segBuffers);
+    const multiMap = videoRes.mapBuffers?.size > 1 || (audioRes && audioRes.mapBuffers?.size > 1);
+    if (multiMap) {
+      const vBuf = await assembleFmp4Stream(videoRes, state);
+      if (audioRes) {
+        const aBuf = await assembleFmp4Stream(audioRes, state);
+        const merged = await mergeTracksWithFfmpegWasm(vBuf, aBuf, { format: "mp4" }, { signal: state.abort.signal });
+        outputBytes = merged.bytes;
+      } else {
+        outputBytes = vBuf;
+      }
+    } else {
+      outputBytes = audioRes
+        ? muxFmp4Tracks({
+            videoInit: videoRes.initBytes,
+            videoSegments: videoRes.segBuffers,
+            audioInit: audioRes.initBytes,
+            audioSegments: audioRes.segBuffers,
+          })
+        : concatFmp4Segments(videoRes.initBytes, videoRes.segBuffers);
+    }
   } else {
     outputBytes = remuxSegmentsToMp4(videoRes.segEntries, {
       audioOnly: Boolean(config.audioOnly),
@@ -414,8 +571,8 @@ async function executeDashVod(jobId, config, state) {
   let audioTrk = config.audioTrack;
 
   if (!videoVar && !audioTrk) {
-    const xml = await fetchWithRetry(config.mpdUrl, { signal: state.abort.signal, asText: true });
-    const parsed = parseDashManifest(xml, config.mpdUrl);
+    const { text: xml, finalUrl } = await fetchTextWithUrl(config.mpdUrl, { signal: state.abort.signal });
+    const parsed = parseDashManifest(xml, finalUrl);
     if (parsed.isDrm) {
       throw new Error(`DRM protected DASH stream (${parsed.drmSchemes.join(", ")}). Cannot download.`);
     }
@@ -516,7 +673,7 @@ async function executeHttpRangeJob(jobId, config, state) {
     useOpfs: config.useOpfs !== false,
     jobId,
   });
-  emit(MSG.OFFSCREEN_JOB_COMPLETE, { jobId, blobUrl, sizeBytes, mime, usedRange: res.usedRange });
+  await emitJobComplete(jobId, config, { blobUrl, sizeBytes, mime, usedRange: res.usedRange });
 }
 
 function splitMp4InitAndSegments(bytes) {
@@ -582,7 +739,7 @@ async function executePairMerge(jobId, config, state) {
     useOpfs: config.useOpfs !== false,
     jobId,
   });
-  emit(MSG.OFFSCREEN_JOB_COMPLETE, { jobId, blobUrl, sizeBytes, mime: finalMime });
+  await emitJobComplete(jobId, config, { blobUrl, sizeBytes, mime: finalMime });
 }
 
 function base64ToUint8(b64) {
@@ -629,15 +786,17 @@ async function executeMseMux(jobId, config) {
     useOpfs: true,
     jobId,
   });
-  emit(MSG.OFFSCREEN_JOB_COMPLETE, { jobId, blobUrl, sizeBytes, mime });
+  await emitJobComplete(jobId, config, { blobUrl, sizeBytes, mime });
 }
 
 async function executeHlsLiveDvr(jobId, config, state) {
   let playlistUrl = config.url;
-  const firstText = await fetchWithRetry(playlistUrl, { signal: state.abort.signal, asText: true });
-  const firstParsed = parseHlsManifest(firstText, playlistUrl);
+  const { text: firstText, finalUrl: firstFinalUrl } = await fetchTextWithUrl(playlistUrl, { signal: state.abort.signal });
+  const firstParsed = parseHlsManifest(firstText, firstFinalUrl);
   if (firstParsed.kind === "master") {
-    playlistUrl = firstParsed.variants[0]?.url || playlistUrl;
+    playlistUrl = firstParsed.variants[0]?.url || firstFinalUrl;
+  } else {
+    playlistUrl = firstFinalUrl;
   }
 
   const getKey = makeKeyFetcher(state.abort.signal);
@@ -651,15 +810,18 @@ async function executeHlsLiveDvr(jobId, config, state) {
 
   while (!state.stopLive && !state.abort.signal.aborted) {
     let text;
+    let curFinalUrl = playlistUrl;
     try {
-      text = await fetchWithRetry(playlistUrl, { signal: state.abort.signal, asText: true, retries: 2 });
+      const res = await fetchTextWithUrl(playlistUrl, { signal: state.abort.signal, retries: 2 });
+      text = res.text;
+      curFinalUrl = res.finalUrl;
     } catch (err) {
       if (state.abort.signal.aborted) throw err;
       await new Promise((r) => setTimeout(r, 1500));
       continue;
     }
 
-    const parsed = parseHlsManifest(text, playlistUrl);
+    const parsed = parseHlsManifest(text, curFinalUrl);
     if (parsed.isDrm) {
       throw new Error(`DRM protected live stream (${parsed.drmSchemes.join(", ")}). Cannot record.`);
     }
@@ -728,15 +890,15 @@ async function executeHlsLiveDvr(jobId, config, state) {
     useOpfs: config.useOpfs !== false,
     jobId,
   });
-  emit(MSG.OFFSCREEN_JOB_COMPLETE, { jobId, blobUrl, sizeBytes, mime });
+  await emitJobComplete(jobId, config, { blobUrl, sizeBytes, mime });
 }
 
 async function executeSubtitle(jobId, config, state) {
-  const raw = await fetchWithRetry(config.url, { signal: state.abort.signal, asText: true });
+  const { text: raw, finalUrl } = await fetchTextWithUrl(config.url, { signal: state.abort.signal });
   let finalText = raw;
 
   if (raw.trimStart().startsWith("#EXTM3U")) {
-    const parsed = parseHlsManifest(raw, config.url);
+    const parsed = parseHlsManifest(raw, finalUrl);
     const chunks = await runConcurrentPool(
       parsed.segments,
       Math.max(1, Math.min(8, config.concurrency || 4)),
@@ -755,9 +917,11 @@ async function executeSubtitle(jobId, config, state) {
   const mime =
     config.convertToSrt || config.targetSubtitleFormat === "srt"
       ? "application/x-subrip"
-      : config.targetSubtitleFormat === "txt"
-        ? "text/plain; charset=utf-8"
-        : "text/vtt";
+      : config.targetSubtitleFormat === "ass" || config.targetSubtitleFormat === "ssa"
+        ? "text/x-ssa; charset=utf-8"
+        : config.targetSubtitleFormat === "txt"
+          ? "text/plain; charset=utf-8"
+          : "text/vtt";
   const blob = new Blob([finalText], { type: mime });
   const blobUrl = URL.createObjectURL(blob);
   emit(MSG.OFFSCREEN_JOB_COMPLETE, { jobId, blobUrl, sizeBytes: blob.size, mime });
@@ -848,22 +1012,23 @@ async function executeGenerateThumbnail(config, state) {
   if (kind === "hls-master" || kind === "hls-media") {
     const getKey = makeKeyFetcher(signal);
     let targetUrl = config.variantUrl || config.url;
-    let text = await fetchWithRetry(targetUrl, { signal, asText: true, retries: 1 });
-    let parsed = parseHlsManifest(text, targetUrl);
+    let { text, finalUrl } = await fetchTextWithUrl(targetUrl, { signal, retries: 1 });
+    let parsed = parseHlsManifest(text, finalUrl);
     if (parsed.kind === "master") {
       const smallest = [...parsed.variants].sort(
         (a, b) => (a.bandwidth || a.height || 1e12) - (b.bandwidth || b.height || 1e12)
       )[0];
-      targetUrl = smallest?.url || targetUrl;
-      text = await fetchWithRetry(targetUrl, { signal, asText: true, retries: 1 });
-      parsed = parseHlsManifest(text, targetUrl);
+      targetUrl = smallest?.url || finalUrl;
+      ({ text, finalUrl } = await fetchTextWithUrl(targetUrl, { signal, retries: 1 }));
+      parsed = parseHlsManifest(text, finalUrl);
     }
     if (parsed.isDrm) throw new Error(`DRM protected stream (${parsed.drmSchemes.join(", ")})`);
-    const seg = parsed.segments[0];
+    const contentSegs = stripHlsAdSegments(parsed.segments);
+    const seg = contentSegs[0];
     if (!seg) throw new Error("No segments for thumbnail");
 
     let initBytes = null;
-    const firstMap = seg.map?.uri ? seg.map : parsed.segments.find((s) => s.map?.uri)?.map;
+    const firstMap = seg.map?.uri ? seg.map : contentSegs.find((s) => s.map?.uri)?.map;
     if (firstMap?.uri) {
       initBytes = await fetchWithRetry(firstMap.uri, { signal, byteRange: firstMap.byteRange, retries: 1 });
     }
@@ -882,8 +1047,8 @@ async function executeGenerateThumbnail(config, state) {
   if (kind === "dash-mpd") {
     let variant = config.dashVariant || null;
     if (!variant) {
-      const xml = await fetchWithRetry(config.url, { signal, asText: true, retries: 1 });
-      const parsed = parseDashManifest(xml, config.url);
+      const { text: xml, finalUrl } = await fetchTextWithUrl(config.url, { signal, retries: 1 });
+      const parsed = parseDashManifest(xml, finalUrl);
       if (parsed.isDrm) throw new Error(`DRM protected DASH stream (${parsed.drmSchemes.join(", ")})`);
       variant = [...parsed.videoVariants].sort(
         (a, b) => (a.bandwidth || a.height || 1e12) - (b.bandwidth || b.height || 1e12)
@@ -921,21 +1086,57 @@ async function executeGenerateThumbnail(config, state) {
 async function executeHlsPreview(config, state) {
   const getKey = makeKeyFetcher(state.abort.signal);
   let targetUrl = config.url;
-  let text = await fetchWithRetry(targetUrl, { signal: state.abort.signal, asText: true });
-  let parsed = parseHlsManifest(text, targetUrl);
+  let { text, finalUrl } = await fetchTextWithUrl(targetUrl, { signal: state.abort.signal });
+
+  if (text.trimStart().startsWith("<?xml") || text.includes("<MPD")) {
+    const parsedDash = parseDashManifest(text, finalUrl);
+    if (parsedDash.isDrm) throw new Error(`DRM protected DASH stream (${parsedDash.drmSchemes.join(", ")})`);
+    const hdOrUnder = parsedDash.videoVariants.filter((v) => v.height > 0 && v.height <= 720);
+    const chosenV = hdOrUnder[0] || parsedDash.videoVariants[parsedDash.videoVariants.length - 1] || parsedDash.videoVariants[0];
+    if (!chosenV) throw new Error("No video variants available for DASH preview");
+    const chosenA = parsedDash.audioTracks[0] || null;
+    const vSlice = (chosenV.segments || []).slice(0, 2);
+    const aSlice = chosenA ? (chosenA.segments || []).slice(0, 2) : [];
+    if (!vSlice.length) throw new Error("No DASH segments available for preview");
+
+    const vInit = chosenV.initUrl
+      ? await fetchWithRetry(chosenV.initUrl, { signal: state.abort.signal, byteRange: chosenV.initByteRange })
+      : null;
+    const vSegs = [];
+    for (const seg of vSlice) {
+      vSegs.push(await fetchWithRetry(seg.url, { signal: state.abort.signal, byteRange: seg.byteRange }));
+    }
+    let aInit = null;
+    const aSegs = [];
+    if (chosenA && aSlice.length) {
+      if (chosenA.initUrl) {
+        aInit = await fetchWithRetry(chosenA.initUrl, { signal: state.abort.signal, byteRange: chosenA.initByteRange });
+      }
+      for (const seg of aSlice) {
+        aSegs.push(await fetchWithRetry(seg.url, { signal: state.abort.signal, byteRange: seg.byteRange }));
+      }
+    }
+    const outBytes = muxFmp4Tracks({ videoInit: vInit, videoSegments: vSegs, audioInit: aInit, audioSegments: aSegs });
+    const blob = new Blob([outBytes], { type: "video/mp4" });
+    const blobUrl = URL.createObjectURL(blob);
+    const duration = vSlice.reduce((acc, s) => acc + (Number(s.duration) || 0), 0);
+    return { ok: true, blobUrl, duration };
+  }
+
+  let parsed = parseHlsManifest(text, finalUrl);
   if (parsed.kind === "master") {
     const hdOrUnder = parsed.variants.filter((v) => v.height > 0 && v.height <= 720);
     const chosen = hdOrUnder[0] || parsed.variants[parsed.variants.length - 1] || parsed.variants[0];
-    targetUrl = chosen?.url || targetUrl;
-    text = await fetchWithRetry(targetUrl, { signal: state.abort.signal, asText: true });
-    parsed = parseHlsManifest(text, targetUrl);
+    targetUrl = chosen?.url || finalUrl;
+    ({ text, finalUrl } = await fetchTextWithUrl(targetUrl, { signal: state.abort.signal }));
+    parsed = parseHlsManifest(text, finalUrl);
   }
   if (parsed.isDrm) throw new Error(`DRM protected stream (${parsed.drmSchemes.join(", ")})`);
-  const slice = parsed.segments.slice(0, 2);
+  const slice = stripHlsAdSegments(parsed.segments).slice(0, 2);
   if (!slice.length) throw new Error("No segments available for preview");
 
   let initBytes = null;
-  const firstMap = slice.find((s) => s.map?.uri)?.map;
+  const firstMap = slice[0].map?.uri ? slice[0].map : slice.find((s) => s.map?.uri)?.map;
   if (firstMap?.uri) {
     initBytes = await fetchWithRetry(firstMap.uri, { signal: state.abort.signal, byteRange: firstMap.byteRange });
   }

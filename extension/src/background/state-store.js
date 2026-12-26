@@ -69,6 +69,7 @@ export class StateStore {
               drmDetected: Boolean(tabObj.drmDetected),
               mseCodecs: Array.isArray(tabObj.mseCodecs) ? tabObj.mseCodecs : [],
               videoPosters: [],
+              contentConnected: false,
             });
           }
         }
@@ -90,6 +91,7 @@ export class StateStore {
         drmDetected: false,
         mseCodecs: [],
         videoPosters: [],
+        contentConnected: false,
         mseCapture: { armed: false, videoBytes: 0, audioBytes: 0, chunks: 0, blockedByDrm: false },
       };
       this.tabs.set(tabId, entry);
@@ -103,8 +105,9 @@ export class StateStore {
     this.scheduleBroadcast();
   }
 
-  updatePageMeta(tabId, meta = {}) {
+  updatePageMeta(tabId, meta = {}, { fromContent = false } = {}) {
     const tab = this.getTabState(tabId);
+    if (fromContent) tab.contentConnected = true;
     tab.pageMeta = { ...tab.pageMeta, ...meta };
     const videoItems = [...tab.items.values()].filter(
       (i) => !i.isRawSegment && ["video", "hls-master", "hls-media", "dash-mpd"].includes(i.kind)
@@ -135,12 +138,15 @@ export class StateStore {
 
   updateVideoPosters(tabId, entries = [], pageUrl = "") {
     const tab = this.getTabState(tabId);
+    tab.contentConnected = true;
     const normalized = (Array.isArray(entries) ? entries : []).slice(0, 30).map((e) => ({
+      src: String(e?.src || ""),
       poster: String(e?.poster || ""),
       title: String(e?.title || ""),
       width: Number(e?.width) || 0,
       height: Number(e?.height) || 0,
       duration: Number(e?.duration) || 0,
+      visibleRatio: Number(e?.visibleRatio) || (e?.inViewport ? 1 : 0),
       inViewport: Boolean(e?.inViewport),
       isPlaying: Boolean(e?.isPlaying),
       pageUrl: String(e?.pageUrl || pageUrl || tab.pageMeta?.pageUrl || ""),
@@ -149,8 +155,10 @@ export class StateStore {
 
     let changed = false;
     for (const item of tab.items.values()) {
-      if (item.domActive) {
+      if (item.domActive || item.domPlaying || item.domVisibleRatio) {
         item.domActive = false;
+        item.domPlaying = false;
+        item.domVisibleRatio = 0;
         changed = true;
       }
     }
@@ -172,8 +180,19 @@ export class StateStore {
     let match = null;
     let matchKind = "";
 
+    // Pass 0: Exact direct src match (direct progressive <video src="..."> elements)
+    const itemUrlNoHash = String(item.url || "").split("#")[0];
+    for (const entry of posters) {
+      if (!entry.src) continue;
+      if (entry.src.split("#")[0] === itemUrlNoHash || normalizeMediaUrl(entry.src) === item.canonicalKey) {
+        match = entry;
+        matchKind = "src";
+        break;
+      }
+    }
+
     // Pass 1: Shared ID token match (handles X/Twitter amplify_video/<id> <-> amplify_video_thumb/<id> and slug stems)
-    if (itemTokens.size > 0) {
+    if (!match && itemTokens.size > 0) {
       for (const entry of posters) {
         if (!entry.poster) continue;
         const pTokens = extractIdTokens(entry.poster);
@@ -252,8 +271,18 @@ export class StateStore {
       changed = true;
     }
     const nextActive = Boolean(match.inViewport || match.isPlaying);
+    const nextPlaying = Boolean(match.isPlaying);
+    const nextRatio = Number(match.visibleRatio) || (match.inViewport ? 1 : 0);
     if (item.domActive !== nextActive) {
       item.domActive = nextActive;
+      changed = true;
+    }
+    if (Boolean(item.domPlaying) !== nextPlaying) {
+      item.domPlaying = nextPlaying;
+      changed = true;
+    }
+    if ((item.domVisibleRatio || 0) !== nextRatio) {
+      item.domVisibleRatio = nextRatio;
       changed = true;
     }
     if (match.poster && (!item.poster || item.posterSource === "page-meta")) {
@@ -322,14 +351,20 @@ export class StateStore {
     // Skip if already represented as a child variant URL inside a parsed master playlist
     if (!incoming.forceTopLevel) {
       for (const existing of tab.items.values()) {
-        if (existing.manifest?.variants?.some((v) => v.url === incoming.url)) {
-          // Still merge headers if richer
-          if (incoming.headers) {
+        if (existing.manifest?.kind === "master" && isXChildRenditionOf(incoming.url, existing.url)) {
+          if (incoming.headers && !existing.headersBare) {
             existing.headers = { ...existing.headers, ...incoming.headers };
           }
           return existing;
         }
-        if (existing.manifest?.audioTracks?.some((a) => a.url === incoming.url)) {
+        if (existing.manifest?.variants?.some((v) => isSameHlsVariantPath(v.url, incoming.url))) {
+          // Still merge headers if richer
+          if (incoming.headers && !existing.headersBare) {
+            existing.headers = { ...existing.headers, ...incoming.headers };
+          }
+          return existing;
+        }
+        if (existing.manifest?.audioTracks?.some((a) => isSameHlsVariantPath(a.url, incoming.url))) {
           return existing;
         }
       }
@@ -344,15 +379,32 @@ export class StateStore {
         ...incoming,
         id,
         canonicalKey: canonical,
+        kind: existing.kind === "hls-master" && incoming.kind === "hls-media" ? "hls-master" : incoming.kind || existing.kind,
+        ext:
+          existing.manifest &&
+          (incoming.ext === "m3u8" || incoming.ext === "mpd") &&
+          existing.ext !== "m3u8" &&
+          existing.ext !== "mpd"
+            ? existing.ext
+            : incoming.ext || existing.ext,
         title: incoming.title || existing.title || tab.pageMeta.title || existing.fallbackTitle || "Untitled media",
         poster: useIncomingPoster ? incoming.poster : existing.poster || "",
         posterSource: useIncomingPoster ? incoming.posterSource || "" : existing.posterSource || "",
         pageUrl: incoming.pageUrl || existing.pageUrl || tab.pageMeta.pageUrl || "",
-        headers: { ...(existing.headers || {}), ...(incoming.headers || {}) },
+        headers: existing.headersBare && !incoming.forceTopLevel
+          ? {}
+          : incoming.replaceHeaders
+            ? { ...(incoming.headers || {}) }
+            : { ...(existing.headers || {}), ...(incoming.headers || {}) },
+        headersBare: Boolean(incoming.replaceHeaders || existing.headersBare),
         sizeBytes: Math.max(existing.sizeBytes || 0, incoming.sizeBytes || 0),
         duration: incoming.duration || existing.duration || 0,
         width: incoming.width || existing.width || 0,
         height: incoming.height || existing.height || 0,
+        resolution: incoming.resolution || existing.resolution || "",
+        codecLabel: incoming.codecLabel || existing.codecLabel || "",
+        assetId: incoming.assetId || existing.assetId || "",
+        isAudioOnly: Boolean(incoming.isAudioOnly ?? existing.isAudioOnly),
         isDrm: Boolean(existing.isDrm || incoming.isDrm),
         drmSchemes: [...new Set([...(existing.drmSchemes || []), ...(incoming.drmSchemes || [])])],
         updatedAt: Date.now(),
@@ -397,6 +449,7 @@ export class StateStore {
       domMatched: Boolean(incoming.domMatched),
       domActive: Boolean(incoming.domActive),
       pageUrl: incoming.pageUrl || tab.pageMeta.pageUrl || "",
+      assetId: incoming.assetId || "",
       mimeType: incoming.mimeType || "",
       sizeBytes: incoming.sizeBytes || 0,
       duration: incoming.duration || 0,
@@ -405,12 +458,14 @@ export class StateStore {
       resolution: incoming.resolution || "",
       codecLabel: incoming.codecLabel || "",
       isRawSegment: Boolean(incoming.isRawSegment),
+      isAudioOnly: Boolean(incoming.isAudioOnly),
       isLive: Boolean(incoming.isLive),
       isEncrypted: Boolean(incoming.isEncrypted),
       isDrm: Boolean(incoming.isDrm),
       drmSchemes: incoming.drmSchemes || [],
       drmChecked: Boolean(incoming.drmChecked),
       headers: incoming.headers || {},
+      headersBare: Boolean(incoming.replaceHeaders),
       manifest: incoming.manifest || null,
       source: incoming.source || "network",
       createdAt: Date.now(),
@@ -425,16 +480,24 @@ export class StateStore {
     return item;
   }
 
-  hideSubordinateVariant(tabId, variantUrl) {
+  hideSubordinateVariant(tabId, variantUrl, parentUrl = "") {
     const tab = this.tabs.get(tabId);
     if (!tab || !variantUrl) return;
-    const norm = normalizeMediaUrl(variantUrl);
+    let removed = false;
     for (const [id, item] of tab.items.entries()) {
-      if (item.canonicalKey === norm || item.url === variantUrl) {
-        if (item.kind !== "hls-master" && item.kind !== "dash-mpd") {
+      if (parentUrl && item.url === parentUrl) continue;
+      if (isSameHlsVariantPath(item.url, variantUrl) || (parentUrl && isXChildRenditionOf(item.url, parentUrl))) {
+        const isParsedMaster = item.manifest?.kind === "master" || item.kind === "dash-mpd";
+        if (!isParsedMaster) {
           tab.items.delete(id);
+          removed = true;
         }
       }
+    }
+    if (removed) {
+      this.schedulePersistSession();
+      this.scheduleBroadcast();
+      this._notifyBadge(tabId);
     }
   }
 
@@ -496,6 +559,8 @@ export class StateStore {
   }
 
   async addHistoryEntry(entry) {
+    const rawPoster = entry.poster || "";
+    const safePoster = rawPoster.startsWith("data:") && rawPoster.length > 24000 ? "" : rawPoster;
     const record = {
       id: entry.id || `hist_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       title: entry.title || "Downloaded media",
@@ -509,8 +574,12 @@ export class StateStore {
       sizeBytes: entry.sizeBytes || 0,
       engine: entry.engine || "browser",
       completedAt: Date.now(),
-      poster: entry.poster || "",
+      poster: safePoster,
       kind: entry.kind || "video",
+      previewUrl: entry.previewUrl || "",
+      previewKind: entry.previewKind || "",
+      duration: Number(entry.duration) || 0,
+      isAudioOnly: Boolean(entry.isAudioOnly),
       headers: entry.headers || {},
     };
     this.history.unshift(record);
@@ -518,7 +587,10 @@ export class StateStore {
       this.history.length = MAX_HISTORY_ITEMS;
     }
     try {
-      await chrome.storage.local.set({ [LOCAL_HISTORY_KEY]: this.history });
+      const toStore = this.history.map((h, idx) =>
+        idx >= 40 && h.poster && h.poster.startsWith("data:") ? { ...h, poster: "" } : h
+      );
+      await chrome.storage.local.set({ [LOCAL_HISTORY_KEY]: toStore });
     } catch {
       // ignore
     }
@@ -551,10 +623,14 @@ export class StateStore {
     this.scheduleBroadcast();
   }
 
-  buildSnapshot(activeTabId = null) {
+  buildSnapshot(activeTabId = null, extra = {}) {
     const sortItems = (arr) =>
       arr.sort((a, b) => {
         if (Boolean(b.domActive) !== Boolean(a.domActive)) return b.domActive ? 1 : -1;
+        if (Boolean(b.domPlaying) !== Boolean(a.domPlaying)) return b.domPlaying ? 1 : -1;
+        if (a.domActive && b.domActive && (b.domVisibleRatio || 0) !== (a.domVisibleRatio || 0)) {
+          return (b.domVisibleRatio || 0) - (a.domVisibleRatio || 0);
+        }
         if (Boolean(b.domMatched) !== Boolean(a.domMatched)) return b.domMatched ? 1 : -1;
         const rank = (it) => {
           if (it.kind === "hls-master" || it.kind === "dash-mpd") return 0;
@@ -591,9 +667,17 @@ export class StateStore {
       return sib ? { ...it, suggestedAudioId: sib.id, suggestedAudioTitle: sib.title || "Audio track" } : it;
     });
 
+    const activeViewportItem = tabItems.find(
+      (it) => it.domActive && !it.isRawSegment && !it.isDrm && it.kind !== "subtitle"
+    );
+
     return {
       activeTabId,
+      activeViewportItemId: activeViewportItem?.id || "",
       pageMeta: tabObj?.pageMeta || {},
+      contentConnected: Boolean(tabObj?.contentConnected),
+      needsPageReload: Boolean(extra.needsPageReload),
+      restrictedReason: extra.restrictedReason || "",
       drmDetectedOnTab: Boolean(tabObj?.drmDetected),
       mseCapture: tabObj?.mseCapture || { armed: false, videoBytes: 0, audioBytes: 0, chunks: 0, blockedByDrm: false },
       tabItems,
@@ -650,6 +734,49 @@ export class StateStore {
     if (this._onBadgeChange) {
       this._onBadgeChange(tabId);
     }
+  }
+}
+
+function getXPlPrefix(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    const m = /^(\/(?:amplify_video|ext_tw_video)\/\d+\/pl\/)/i.exec(u.pathname);
+    return m ? `${u.origin}${m[1].toLowerCase()}` : "";
+  } catch {
+    return "";
+  }
+}
+
+function isXChildRenditionOf(childUrl, masterUrl) {
+  const cPre = getXPlPrefix(childUrl);
+  const mPre = getXPlPrefix(masterUrl);
+  if (!cPre || !mPre || cPre !== mPre) return false;
+  return /\/pl\/(?:avc1|hvc1|mp4a)\//i.test(childUrl) && !/\/pl\/(?:avc1|hvc1|mp4a)\//i.test(masterUrl);
+}
+
+function isSameHlsVariantPath(urlA, urlB) {
+  if (!urlA || !urlB) return false;
+  if (urlA === urlB) return true;
+  if (normalizeMediaUrl(urlA) === normalizeMediaUrl(urlB)) return true;
+  if (isXChildRenditionOf(urlA, urlB) || isXChildRenditionOf(urlB, urlA)) return true;
+  try {
+    const a = new URL(urlA);
+    const b = new URL(urlB);
+    if (a.origin !== b.origin || a.pathname !== b.pathname) return false;
+    const pLower = a.pathname.toLowerCase();
+    const isHlsPath = pLower.includes(".m3u8") || pLower.includes("format=m3u8");
+    const segCount = a.pathname.split("/").filter(Boolean).length;
+    if (!isHlsPath || segCount < 2) return false;
+    const idParams = ["id", "vid", "video", "asset", "clip", "media", "stream", "file"];
+    for (const k of idParams) {
+      const va = a.searchParams.get(k);
+      const vb = b.searchParams.get(k);
+      if (va !== null && vb !== null && va !== vb) return false;
+      if ((va !== null) !== (vb !== null)) return false;
+    }
+    return true;
+  } catch {
+    return false;
   }
 }
 

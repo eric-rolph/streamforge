@@ -176,7 +176,14 @@ export async function downloadHttpRange(
           if (res.status !== 206 && res.status !== 200) {
             throw new Error(`HTTP ${res.status} on byte range ${chunk.start}-${chunk.end}`);
           }
-          const buf = new Uint8Array(await res.arrayBuffer());
+          let buf = new Uint8Array(await res.arrayBuffer());
+          if (res.status === 200 && chunks.length > 1) {
+            if (buf.byteLength >= chunk.end + 1) {
+              buf = buf.slice(chunk.start, chunk.end + 1);
+            } else if (chunk.start > 0) {
+              throw new Error(`Server ignored Range header (HTTP 200, ${buf.byteLength} B)`);
+            }
+          }
           parts[idx] = buf;
           downloadedBytes += buf.byteLength;
           doneCount++;

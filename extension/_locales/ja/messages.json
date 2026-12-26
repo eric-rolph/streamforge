@@ -4,7 +4,7 @@
     "description": "Extension title in Japanese (<= 45 chars)"
   },
   "extDesc": {
-    "message": "無料のローカル動画ダウンローダー。HLS/DASHリマックス、HEVC/H.264 MP4、Range Turbo、トリマー、ライブDVR、ギャラリー保存対応。",
+    "message": "完全無料・外部アプリ不要の動画ダウンローダー。ライブサムネイル再生、HLS/DASHのMP4変換、内蔵FFmpeg、トリマー、追従サイドパネル対応。",
     "description": "Extension summary in Japanese (<= 132 chars)"
   }
 }

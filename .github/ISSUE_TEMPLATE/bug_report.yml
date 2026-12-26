@@ -1,0 +1,81 @@
+name: Bug Report
+description: Report a reproducible issue in StreamForge (non-DRM, non-YouTube pages).
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Check [SUPPORT.md](https://github.com/eric-rolph/streamforge/blob/main/SUPPORT.md) first for common fixes (reloading tabs, allowing file URL access for local previews, restoring hidden hover-pill sites).
+  - type: input
+    id: version
+    attributes:
+      label: StreamForge Version
+      description: Shown in Settings under diagnostics.
+      placeholder: "4.6.0"
+    validations:
+      required: true
+  - type: input
+    id: browser
+    attributes:
+      label: Chrome Version & OS
+      placeholder: "Chrome 159 / Windows 11"
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: UI Surface
+      options:
+        - Popup
+        - Side Panel
+        - Studio Dashboard
+        - Options / Settings
+        - Hover Pill
+        - Optional Companion
+    validations:
+      required: true
+  - type: dropdown
+    id: feature
+    attributes:
+      label: Media / Feature Type
+      options:
+        - HLS (.m3u8)
+        - DASH (.mpd)
+        - Direct video/audio
+        - Queue/History preview
+        - FFmpeg WASM conversion/trim
+        - Subtitles / Gallery
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open ...
+        2. Play ...
+        3. Click ...
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected vs Actual Behavior
+      placeholder: Explain what you expected to happen and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: errors
+    attributes:
+      label: Extension Errors or Console Output (optional)
+      description: Paste any relevant lines from chrome://extensions → StreamForge → Errors.
+      render: text
+  - type: checkboxes
+    id: policy
+    attributes:
+      label: Policy Confirmation
+      options:
+        - label: I confirm this media is non-DRM and not from YouTube.
+          required: true

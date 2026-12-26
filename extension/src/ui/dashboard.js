@@ -2,6 +2,7 @@ import { buildCurlCommand, buildFfmpegCommand, buildYtDlpCommand } from "../core
 import { COMPANION_FORMATS, COMPANION_HW_FORMATS, MSG } from "../core/constants.js";
 import { formatBitrate, formatBytes, formatDuration } from "../core/media-classifier.js";
 import { icon } from "./icons.js";
+import { buildTransferThumbItem, canAutoplayThumb, ThumbPlayerManager } from "./thumb-player.js";
 
 /**
  * StreamForge v2.0 Full-Tab 3-Column Broadcast Studio Dashboard.
@@ -11,6 +12,8 @@ import { icon } from "./icons.js";
  */
 
 const root = document.getElementById("dashboard-root");
+const thumbPlayers = new ThumbPlayerManager({ maxConcurrent: 2, sendMsg });
+const transferThumbPlayers = new ThumbPlayerManager({ maxConcurrent: 2, sendMsg });
 
 const ui = {
   scope: "all",
@@ -171,9 +174,9 @@ function getFilteredItems() {
   const q = ui.search.trim().toLowerCase();
   return source.filter((it) => {
     if (it.isRawSegment && !ui.state.settings?.showRawSegments) return false;
-    if (ui.filter === "video" && !["video", "hls-master", "hls-media", "dash-mpd"].includes(it.kind)) return false;
+    if (ui.filter === "video" && (!["video", "hls-master", "hls-media", "dash-mpd"].includes(it.kind) || it.isAudioOnly)) return false;
     if (ui.filter === "streams" && !["hls-master", "hls-media", "dash-mpd"].includes(it.kind)) return false;
-    if (ui.filter === "audio" && it.kind !== "audio") return false;
+    if (ui.filter === "audio" && it.kind !== "audio" && !it.isAudioOnly) return false;
     if (ui.filter === "subtitles" && it.kind !== "subtitle") return false;
     if (q && !`${it.title || ""} ${it.url || ""} ${it.codecLabel || ""}`.toLowerCase().includes(q)) return false;
     return true;
@@ -188,8 +191,8 @@ function getSelectedItem(items) {
     ui.trimIn = 0;
     ui.trimOut = found.duration || 0;
     ui.variantIdx = 0;
-    ui.audioIdx = 0;
-    ui.format = found.kind === "audio" ? "m4a" : "mp4";
+    ui.audioIdx = -1;
+    ui.format = found.kind === "audio" || found.isAudioOnly ? "m4a" : "mp4";
   }
   return found || null;
 }
@@ -227,7 +230,7 @@ function renderTopbar() {
           onClick: comp.available
             ? undefined
             : () => {
-                ui.companionModalReason = "Upgrade to the optional free local FFmpeg Companion for NVIDIA NVENC GPU encoding, files over 256 MB, and yt-dlp.";
+                ui.companionModalReason = "Upgrade to the optional free local FFmpeg Companion for NVIDIA NVENC GPU encoding and files over 256 MB.";
                 render();
               },
         },
@@ -367,7 +370,7 @@ function renderLeftColumn(items) {
           ui.trimIn = 0;
           ui.trimOut = it.duration || 0;
           ui.variantIdx = 0;
-          ui.audioIdx = 0;
+          ui.audioIdx = -1;
           ui.format = it.kind === "audio" ? "m4a" : "mp4";
           render();
         },
@@ -389,11 +392,19 @@ function renderLeftColumn(items) {
           : null,
         h(
           "div",
-          { class: `studio-list-thumb ${isThumbLoading ? "is-loading" : ""}` },
+          {
+            class: `studio-list-thumb ${isThumbLoading ? "is-loading" : ""}`,
+            onMouseenter: canAutoplayThumb(it, ui.state.settings) ? () => thumbPlayers.setHovered(it.id) : undefined,
+            onMouseleave: canAutoplayThumb(it, ui.state.settings) ? () => thumbPlayers.setHovered(null) : undefined,
+          },
           [
             it.poster
               ? h("img", { src: it.poster, alt: "", loading: "lazy" })
-              : icon(it.kind === "audio" ? "music" : it.kind === "subtitle" ? "subtitles" : "film", 14),
+              : icon(it.kind === "audio" || it.isAudioOnly ? "music" : it.kind === "subtitle" ? "subtitles" : "film", 14),
+            canAutoplayThumb(it, ui.state.settings) ? thumbPlayers.getOrCreateVideo(it) : null,
+            canAutoplayThumb(it, ui.state.settings)
+              ? h("div", { class: "thumb-progress" }, [h("span", { class: "thumb-progress-fill" })])
+              : null,
           ]
         ),
         h("div", { class: "media-meta" }, [
@@ -531,6 +542,7 @@ function renderLeftColumn(items) {
           icon("search", 13),
           h("input", {
             type: "search",
+            id: "sf-lib-search",
             class: "search-input",
             placeholder: "Search library...",
             value: ui.search,
@@ -563,7 +575,7 @@ function renderLeftColumn(items) {
     batchBar,
     h(
       "div",
-      { class: "studio-col-body" },
+      { class: "studio-col-body sf-left-col-body" },
       list.length
         ? list
         : [
@@ -596,13 +608,35 @@ function renderCenterColumn(item) {
   const variants = getVariants(item);
   const activeVar = variants[Math.min(ui.variantIdx, Math.max(0, variants.length - 1))] || null;
   const audioTracks = item.manifest?.audioTracks || [];
-  const activeAudio = audioTracks[ui.audioIdx] || null;
+  const defaultDashAudioIdx = () => {
+    if (!audioTracks.length) return 0;
+    if (activeVar?.audioGroupId) {
+      const grp = audioTracks.findIndex((a) => a.groupId === activeVar.audioGroupId);
+      if (grp >= 0) return grp;
+    }
+    const def = audioTracks.findIndex((a) => a.isDefault);
+    return def >= 0 ? def : audioTracks.length - 1;
+  };
+  const safeAudioIdx = Math.min(
+    Math.max(0, ui.audioIdx >= 0 ? ui.audioIdx : defaultDashAudioIdx()),
+    Math.max(0, audioTracks.length - 1)
+  );
+  const activeAudio = audioTracks[safeAudioIdx] || null;
   const dur = Math.max(0, Number(item.duration) || 0);
   const trimInPct = dur > 0 ? Math.min(100, (ui.trimIn / dur) * 100) : 0;
   const trimOutPct = dur > 0 ? Math.min(100, ((ui.trimOut || dur) / dur) * 100) : 100;
 
-  const isDirectPlayable = !item.isDrm && /\.(mp4|webm|mov|m4a|mp3|ogg)(\?|$)/i.test(activeVar?.url || item.url);
-  const isHlsStream = !item.isDrm && (item.kind === "hls-master" || item.kind === "hls-media" || /\.m3u8(\?|$)/i.test(activeVar?.url || item.url));
+  const isDirectPlayable =
+    !item.isDrm &&
+    (item.kind === "video" ||
+      item.kind === "audio" ||
+      /\.(mp4|webm|mov|m4a|mp3|ogg)(\?|$)/i.test(activeVar?.url || item.url));
+  const isHlsStream =
+    !item.isDrm &&
+    (item.kind === "hls-master" ||
+      item.kind === "hls-media" ||
+      item.kind === "dash-mpd" ||
+      /\.(m3u8|mpd)(\?|$)/i.test(activeVar?.url || item.url));
   const isSubtitle = item.kind === "subtitle";
   const hlsBlobUrl = ui.hlsPreviewUrls.get(item.id) || "";
   const videoId = "sf-studio-video";
@@ -617,14 +651,19 @@ function renderCenterColumn(item) {
     : getFormatList();
   const effectiveFormat = formats.some((f) => f.value === ui.format) ? ui.format : formats[0].value;
   const startCenterDownload = async (fmtOverride = null) => {
-    const chosen = fmtOverride || effectiveFormat;
+    const chosen = fmtOverride || (formats.some((f) => f.value === ui.format) ? ui.format : formats[0].value);
     if (fmtOverride) ui.format = chosen;
+    const liveAudioIdx = Math.min(
+      Math.max(0, ui.audioIdx >= 0 ? ui.audioIdx : defaultDashAudioIdx()),
+      Math.max(0, audioTracks.length - 1)
+    );
+    const liveAudio = audioTracks[liveAudioIdx] || null;
     const hasTrim = !isSubtitle && dur > 0 && (ui.trimIn > 0 || (ui.trimOut > 0 && ui.trimOut < dur));
     const res = await sendMsg(MSG.START_DOWNLOAD, {
       item,
       variant: activeVar,
       variantUrl: activeVar?.url || item.url,
-      audioTrack: activeAudio,
+      audioTrack: liveAudio,
       subtitleTrack: isSubtitle ? { url: item.url, language: "sub" } : undefined,
       format: chosen,
       trimStart: hasTrim ? String(ui.trimIn) : "",
@@ -872,6 +911,7 @@ function renderCenterColumn(item) {
                         class: "select-compact grow",
                         onChange: (e) => {
                           ui.variantIdx = Number(e.target.value);
+                          ui.audioIdx = -1;
                           render();
                         },
                       },
@@ -891,13 +931,17 @@ function renderCenterColumn(item) {
                         class: "select-compact",
                         onChange: (e) => (ui.audioIdx = Number(e.target.value)),
                       },
-                      audioTracks.map((a, idx) =>
-                        h("option", {
+                      audioTracks.map((a, idx) => {
+                        const base = a.name || a.language || String(idx + 1);
+                        const dup = audioTracks.filter((t) => (t.name || t.language || "") === (a.name || a.language || "")).length > 1;
+                        const m = dup && a.groupId ? /(\d{4,7})/.exec(a.groupId) : null;
+                        const label = m ? `${base} · ${Math.round(Number(m[1]) / 1000)} kbps` : dup && a.groupId ? `${base} (${a.groupId})` : base;
+                        return h("option", {
                           value: String(idx),
-                          selected: idx === ui.audioIdx,
-                          text: `Audio: ${a.name || a.language || idx + 1}`,
-                        })
-                      )
+                          selected: idx === safeAudioIdx,
+                          text: `Audio: ${label}`,
+                        });
+                      })
                     )
                   : null,
                 h(
@@ -977,15 +1021,22 @@ function renderCenterColumn(item) {
 
       // Manifest & CLI Export Drawer (POSIX / PowerShell + live trim/audio/loudnorm)
       (() => {
-        const hasTrim = dur > 0 && (ui.trimIn > 0 || (ui.trimOut > 0 && ui.trimOut < dur));
-        const cliOpts = {
-          shell: ui.cliShell,
-          variantUrl: activeVar?.url,
-          audioUrl: activeAudio?.url,
-          format: ui.format,
-          trimStart: hasTrim ? String(Math.round(ui.trimIn * 10) / 10) : "",
-          trimEnd: hasTrim ? String(Math.round((ui.trimOut || dur) * 10) / 10) : "",
-          normalizeAudio: ui.normalizeAudio,
+        const getLiveCliOpts = () => {
+          const hasTrim = dur > 0 && (ui.trimIn > 0 || (ui.trimOut > 0 && ui.trimOut < dur));
+          const liveAudioIdx = Math.min(
+            Math.max(0, ui.audioIdx >= 0 ? ui.audioIdx : defaultDashAudioIdx()),
+            Math.max(0, audioTracks.length - 1)
+          );
+          const liveAudio = audioTracks[liveAudioIdx] || null;
+          return {
+            shell: ui.cliShell,
+            variantUrl: activeVar?.url,
+            audioUrl: liveAudio?.url,
+            format: ui.format,
+            trimStart: hasTrim ? String(Math.round(ui.trimIn * 10) / 10) : "",
+            trimEnd: hasTrim ? String(Math.round((ui.trimOut || dur) * 10) / 10) : "",
+            normalizeAudio: ui.normalizeAudio,
+          };
         };
         return h("div", { class: "settings-card", style: "padding:12px 14px;gap:10px;" }, [
           h("div", { class: "gallery-toolbar" }, [
@@ -1019,7 +1070,7 @@ function renderCenterColumn(item) {
               "button",
               {
                 class: "btn-ghost",
-                onClick: () => copyText(buildFfmpegCommand(item, cliOpts), `Copied ffmpeg (${ui.cliShell})`),
+                onClick: () => copyText(buildFfmpegCommand(item, getLiveCliOpts()), `Copied ffmpeg (${ui.cliShell})`),
               },
               [icon("terminal", 12), "Copy ffmpeg"]
             ),
@@ -1027,7 +1078,7 @@ function renderCenterColumn(item) {
               "button",
               {
                 class: "btn-ghost",
-                onClick: () => copyText(buildYtDlpCommand(item, cliOpts), `Copied yt-dlp (${ui.cliShell})`),
+                onClick: () => copyText(buildYtDlpCommand(item, getLiveCliOpts()), `Copied yt-dlp (${ui.cliShell})`),
               },
               [icon("terminal", 12), "Copy yt-dlp"]
             ),
@@ -1035,7 +1086,7 @@ function renderCenterColumn(item) {
               "button",
               {
                 class: "btn-ghost",
-                onClick: () => copyText(buildCurlCommand(item, cliOpts), `Copied curl (${ui.cliShell})`),
+                onClick: () => copyText(buildCurlCommand(item, getLiveCliOpts()), `Copied curl (${ui.cliShell})`),
               },
               [icon("copy", 12), "Copy curl"]
             ),
@@ -1053,6 +1104,39 @@ function renderCenterColumn(item) {
         : null,
     ]),
   ]);
+}
+
+function renderTransferThumb(entry, prefix) {
+  const thumbItem = buildTransferThumbItem(entry, prefix);
+  const canPlay = Boolean(thumbItem && canAutoplayThumb(thumbItem, ui.state.settings));
+  const fmt = String(entry.format || "").toLowerCase();
+  const iconName =
+    entry.kind === "audio" || entry.isAudioOnly || ["mp3", "m4a", "flac", "wav", "opus", "aac", "ogg"].includes(fmt)
+      ? "music"
+      : entry.kind === "subtitle" || ["srt", "vtt", "ass", "ssa", "txt"].includes(fmt)
+        ? "subtitles"
+        : ["jpg", "jpeg", "png", "webp", "avif", "gif"].includes(fmt)
+          ? "image"
+          : "film";
+  const isRec = entry.status === "recording";
+  return h(
+    "div",
+    {
+      class: "job-thumb is-compact",
+      onMouseenter: canPlay ? () => transferThumbPlayers.setHovered(thumbItem.id) : undefined,
+      onMouseleave: canPlay ? () => transferThumbPlayers.setHovered(null) : undefined,
+    },
+    [
+      entry.poster ? h("img", { src: entry.poster, alt: "", loading: "lazy" }) : icon(iconName, 14),
+      canPlay ? transferThumbPlayers.getOrCreateVideo(thumbItem) : null,
+      canPlay ? h("div", { class: "thumb-progress" }, [h("span", { class: "thumb-progress-fill" })]) : null,
+      isRec
+        ? h("span", { class: "thumb-duration is-live", text: "LIVE" })
+        : entry.duration > 0
+          ? h("span", { class: "thumb-duration", text: formatDuration(entry.duration) })
+          : null,
+    ]
+  );
 }
 
 function renderRightColumn() {
@@ -1099,7 +1183,7 @@ function renderRightColumn() {
           })
         : null,
     ]),
-    h("div", { class: "studio-col-body" }, [
+    h("div", { class: "studio-col-body sf-right-col-body" }, [
       h("div", { class: "kpi-strip" }, [
         h("div", { class: "kpi-box" }, [
           h("div", { class: "kpi-label", text: "Active" }),
@@ -1132,19 +1216,25 @@ function renderRightColumn() {
       ...(ui.rightTab === "queue"
         ? jobs.map((job) =>
             h("div", { class: "job-card" }, [
-              h("div", { class: "job-head" }, [
-                h("span", { class: "job-title", text: job.filename || job.title }),
-                h("span", {
-                  class: `badge ${job.engine === "turbo" ? "is-turbo" : job.engine === "wasm" ? "is-wasm" : ""}`,
-                  text:
-                    job.engine === "turbo"
-                      ? "RANGE"
-                      : job.engine === "wasm"
-                        ? "WASM"
-                        : job.engine === "companion"
-                          ? "FFMPEG"
-                          : (job.format || "MP4").toUpperCase(),
-                }),
+              h("div", { class: "job-top" }, [
+                renderTransferThumb(job, "job"),
+                h("div", { class: "job-meta" }, [
+                  h("div", { class: "job-head" }, [
+                    h("span", { class: "job-title", text: job.filename || job.title }),
+                    h("span", {
+                      class: `badge ${job.engine === "turbo" ? "is-turbo" : job.engine === "wasm" ? "is-wasm" : ""}`,
+                      text:
+                        job.engine === "turbo"
+                          ? "RANGE"
+                          : job.engine === "wasm"
+                            ? "WASM"
+                            : job.engine === "companion"
+                              ? "FFMPEG"
+                              : (job.format || "MP4").toUpperCase(),
+                    }),
+                  ]),
+                  job.resolution ? h("div", { class: "badge-row" }, [h("span", { class: "badge is-res", text: job.resolution })]) : null,
+                ]),
               ]),
               job.speedHistory?.length ? renderSparklineSvg(job.speedHistory) : null,
               job.chunkStates?.length ? renderHeatmap(job.chunkStates) : null,
@@ -1211,13 +1301,18 @@ function renderRightColumn() {
           )
         : filteredHistory.map((entry) =>
             h("div", { class: "job-card" }, [
-              h("div", { class: "job-head" }, [
-                h("span", { class: "job-title", text: entry.filename || entry.title }),
-                h("span", { class: "badge", text: (entry.format || "MP4").toUpperCase() }),
-              ]),
-              h("div", { class: "job-stats" }, [
-                h("span", { text: [entry.resolution, formatBytes(entry.sizeBytes)].filter(Boolean).join(" · ") || "Saved" }),
-                h("span", { text: entry.engine || "browser" }),
+              h("div", { class: "job-top" }, [
+                renderTransferThumb(entry, "hist"),
+                h("div", { class: "job-meta" }, [
+                  h("div", { class: "job-head" }, [
+                    h("span", { class: "job-title", text: entry.filename || entry.title }),
+                    h("span", { class: "badge", text: (entry.format || "MP4").toUpperCase() }),
+                  ]),
+                  h("div", { class: "job-stats" }, [
+                    h("span", { text: [entry.resolution, formatBytes(entry.sizeBytes)].filter(Boolean).join(" · ") || "Saved" }),
+                    h("span", { text: entry.engine || "browser" }),
+                  ]),
+                ]),
               ]),
               h("div", { class: "job-actions" }, [
                 entry.url
@@ -1234,6 +1329,10 @@ function renderRightColumn() {
                             ext: entry.format || "mp4",
                             headers: entry.headers || {},
                             poster: entry.poster || "",
+                            previewUrl: entry.previewUrl || "",
+                            previewKind: entry.previewKind || "",
+                            duration: Number(entry.duration) || 0,
+                            isAudioOnly: Boolean(entry.isAudioOnly),
                           },
                           format: entry.format || "mp4",
                         });
@@ -1267,7 +1366,7 @@ function renderCompanionModal() {
         h("button", { class: "btn-icon-sq", "aria-label": "Close", onClick: () => { ui.companionModalReason = ""; render(); } }, [icon("x", 13)]),
       ]),
       h("p", { class: "sf-modal-body", text: ui.companionModalReason }),
-      h("p", { class: "sf-modal-note", text: "Bundled ffmpeg.wasm already handles MP4, M4A, MKV, MOV, WebM, GIF, MP3, FLAC, WAV, Opus, trimming, and loudnorm with zero install. Add the free native companion for NVIDIA NVENC, files over 256 MB, and yt-dlp." }),
+      h("p", { class: "sf-modal-note", text: "Bundled ffmpeg.wasm already handles MP4, M4A, MKV, MOV, WebM, GIF, MP3, FLAC, WAV, Opus, trimming, and loudnorm with zero install. Add the free native companion for NVIDIA NVENC GPU encoding and files over 256 MB." }),
       h("div", { class: "url-box", text: cmd }),
       h("div", { class: "sf-modal-actions" }, [
         h("button", { class: "btn-ghost", onClick: () => copyText(cmd, "Copied install command") }, [icon("copy", 12), "Copy command"]),
@@ -1338,8 +1437,12 @@ function requestMissingThumbnails(items) {
 }
 
 function render() {
+  const libFocused = document.activeElement?.id === "sf-lib-search";
+  const libSel = libFocused ? document.activeElement.selectionStart : 0;
   const histFocused = document.activeElement?.id === "sf-history-search";
   const histSel = histFocused ? document.activeElement.selectionStart : 0;
+  const prevLeftScroll = root.querySelector(".sf-left-col-body")?.scrollTop || 0;
+  const prevRightScroll = root.querySelector(".sf-right-col-body")?.scrollTop || 0;
   const items = getFilteredItems();
   const selected = getSelectedItem(items);
   requestMissingThumbnails(items);
@@ -1353,6 +1456,13 @@ function render() {
     ]),
     ...(ui.companionModalReason ? [renderCompanionModal()] : [])
   );
+  if (libFocused) {
+    const inp = document.getElementById("sf-lib-search");
+    if (inp) {
+      inp.focus();
+      try { inp.setSelectionRange(libSel, libSel); } catch { /* ignore */ }
+    }
+  }
   if (histFocused) {
     const inp = document.getElementById("sf-history-search");
     if (inp) {
@@ -1360,7 +1470,35 @@ function render() {
       try { inp.setSelectionRange(histSel, histSel); } catch { /* ignore */ }
     }
   }
+  const leftBody = root.querySelector(".sf-left-col-body") || root;
+  if (prevLeftScroll > 0 && leftBody.classList?.contains("sf-left-col-body")) {
+    leftBody.scrollTop = prevLeftScroll;
+  }
+  thumbPlayers.syncMounted(leftBody, items, ui.state.settings);
+
+  const rightBody = root.querySelector(".sf-right-col-body");
+  if (rightBody) {
+    if (prevRightScroll > 0) rightBody.scrollTop = prevRightScroll;
+    const hq = ui.historySearch.trim().toLowerCase();
+    const rightSource =
+      ui.rightTab === "queue"
+        ? ui.state.downloads || []
+        : hq
+          ? (ui.state.history || []).filter((e) => `${e.title || ""} ${e.filename || ""} ${e.format || ""}`.toLowerCase().includes(hq))
+          : ui.state.history || [];
+    const rightPrefix = ui.rightTab === "queue" ? "job" : "hist";
+    const rightThumbItems = rightSource.map((e) => buildTransferThumbItem(e, rightPrefix)).filter(Boolean);
+    transferThumbPlayers.syncMounted(rightBody, rightThumbItems, ui.state.settings);
+  }
 }
+
+window.addEventListener("unload", () => {
+  thumbPlayers.destroy();
+  transferThumbPlayers.destroy();
+  for (const blobUrl of ui.hlsPreviewUrls.values()) {
+    chrome.runtime.sendMessage({ type: MSG.OFFSCREEN_RELEASE_BLOB, blobUrl }).catch(() => {});
+  }
+});
 
 async function refreshState() {
   const res = await sendMsg(MSG.GET_STATE);

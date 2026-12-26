@@ -199,6 +199,11 @@ function parseMasterPlaylist(lines, baseUrl) {
     uniqueVariants.push(v);
   }
 
+  const isAudioOnly =
+    (uniqueVariants.length > 0 &&
+      uniqueVariants.every((v) => !v.height && !v.videoCodec && Boolean(v.audioCodec))) ||
+    (uniqueVariants.length === 0 && audioTracks.length > 0);
+
   return {
     kind: "master",
     baseUrl,
@@ -207,6 +212,7 @@ function parseMasterPlaylist(lines, baseUrl) {
     subtitleTracks,
     iFramePlaylists,
     independentSegments,
+    isAudioOnly,
     isDrm,
     drmSchemes: [...drmSchemes],
     isLive: false,
@@ -234,6 +240,8 @@ function parseMediaPlaylist(lines, baseUrl) {
   let detectedFmp4 = false;
   let isLowLatency = false;
   let startTimeOffset = null;
+  let inAdBreak = false;
+  const distinctMaps = new Set();
 
   for (const line of lines) {
     if (line.startsWith("#EXT-X-TARGETDURATION:")) {
@@ -255,6 +263,23 @@ function parseMediaPlaylist(lines, baseUrl) {
     }
     if (line === "#EXT-X-DISCONTINUITY") {
       pendingDiscontinuity = true;
+      continue;
+    }
+    if (line === "#EXT-X-CUE-OUT" || line.startsWith("#EXT-X-CUE-OUT:") || line.startsWith("#EXT-X-CUE-OUT-CONT:")) {
+      inAdBreak = true;
+      continue;
+    }
+    if (line === "#EXT-X-CUE-IN") {
+      inAdBreak = false;
+      continue;
+    }
+    if (line.startsWith("#EXT-X-DATERANGE:")) {
+      const attrs = parseAttrList(line.slice("#EXT-X-DATERANGE:".length));
+      if (attrs["SCTE35-OUT"] || String(attrs.CLASS || "").toLowerCase().includes("interstitial")) {
+        inAdBreak = true;
+      } else if (attrs["SCTE35-IN"]) {
+        inAdBreak = false;
+      }
       continue;
     }
     if (line.startsWith("#EXT-X-PART:")) {
@@ -316,12 +341,16 @@ function parseMediaPlaylist(lines, baseUrl) {
     if (!detectedFmp4 && /\.(m4s|mp4|m4f|cmfv|cmfa)(\?|$)/i.test(url)) {
       detectedFmp4 = true;
     }
+    if (currentMap?.uri) {
+      distinctMaps.add(`${currentMap.uri}|${currentMap.byteRange?.start ?? ""}|${currentMap.byteRange?.end ?? ""}`);
+    }
     segments.push({
       url,
       duration: pendingDuration,
       sequence: currentSequence++,
       byteRange: pendingByteRange,
       discontinuity: pendingDiscontinuity,
+      isAd: inAdBreak,
       key: currentKey ? { ...currentKey } : null,
       map: currentMap ? { ...currentMap } : null,
     });
@@ -332,6 +361,9 @@ function parseMediaPlaylist(lines, baseUrl) {
   }
 
   const isLive = !hasEndList && playlistType !== "VOD";
+  const hasAdBreaks = segments.some((s) => s.isAd);
+  const isAudioOnly =
+    segments.length > 0 && segments.every((s) => /\.(aac|m4a|mp3|opus|ogg|flac)(\?|$)/i.test(s.url));
 
   return {
     kind: "media",
@@ -349,5 +381,8 @@ function parseMediaPlaylist(lines, baseUrl) {
     isEncrypted: segments.some((s) => s.key && s.key.method === "AES-128"),
     isDrm,
     drmSchemes: [...drmSchemes],
+    hasAdBreaks,
+    distinctMapCount: distinctMaps.size,
+    isAudioOnly,
   };
 }

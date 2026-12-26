@@ -1,5 +1,5 @@
 /**
- * Live Chrome 159 Hybrid Engine E2E Test Suite (StreamForge v4.1.1).
+ * Live Chrome 159 Hybrid Engine E2E Test Suite (StreamForge v4.5.0).
  * Verifies ZERO-INSTALL bundled ffmpeg.wasm inside real MV3 Offscreen Document:
  *   1. Pure-JS fast path still used for HLS -> MP4 (engine === "browser")
  *   2. HLS -> GIF (engine === "wasm", valid GIF89a, playable)
@@ -383,7 +383,7 @@ try {
   // 14. Diagnostics + SW errors
   await new Promise((r) => setTimeout(r, 800));
   const diag = await sendMsg({ type: "sf:get-diagnostics" });
-  assert.equal(diag?.diagnostics?.version, "4.1.1");
+  assert.equal(diag?.diagnostics?.version, "4.6.0");
   assert.equal(diag?.diagnostics?.activeDnrRules, 0, `DNR rule leak: ${diag?.diagnostics?.activeDnrRules}`);
   if (swCdp) {
     const swEx = swCdp.events.filter((e) => e.method === "Runtime.exceptionThrown");

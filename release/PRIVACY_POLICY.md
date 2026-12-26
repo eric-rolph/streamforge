@@ -1,7 +1,7 @@
 # StreamForge Privacy Policy
 
 **Effective date:** December 25, 2026  
-**Product:** StreamForge — Video & Media Studio (Chrome Extension v4.0.0)
+**Product:** StreamForge — Video & Media Studio (Chrome Extension v4.6.0)
 
 ## Summary
 
@@ -20,4 +20,4 @@ StreamForge runs **100% locally inside your browser**. We do **not** operate rem
 
 ## Contact
 
-For questions or bug reports, open an issue in the StreamForge open-source repository.
+For questions or bug reports, open an issue in the StreamForge open-source repository: https://github.com/eric-rolph/streamforge/issues

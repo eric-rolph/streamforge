@@ -336,3 +336,122 @@ export function mergeTracksWithFfmpegWasm(
   wasmQueue = next.catch(() => {});
   return next;
 }
+
+/**
+ * Concatenates multiple fMP4 buffers (e.g. HLS discontinuity groups with distinct init maps)
+ * using the bundled single-threaded FFmpeg WASM concat demuxer.
+ * Tries fast stream-copy first, then falls back to H.264/AAC re-encode if SPS/PPS differ.
+ */
+export function concatBuffersWithFfmpegWasm(
+  buffers,
+  { format = "mp4" } = {},
+  { onProgress = null, signal = null } = {}
+) {
+  const parts = (Array.isArray(buffers) ? buffers : []).map((b) =>
+    b instanceof Uint8Array ? b : new Uint8Array(b)
+  ).filter((b) => b.byteLength > 0);
+  if (!parts.length) {
+    return Promise.reject(new Error("No buffers provided for concat"));
+  }
+  const totalBytes = parts.reduce((acc, b) => acc + b.byteLength, 0);
+  if (totalBytes > MAX_WASM_INPUT_BYTES) {
+    return Promise.reject(
+      new Error(
+        `COMPANION_REQUIRED: Combined input (${Math.round(totalBytes / 1048576)} MB) exceeds the 256 MB in-browser WASM limit. Install the free local FFmpeg Companion.`
+      )
+    );
+  }
+  if (parts.length === 1) {
+    return Promise.resolve({ bytes: new Uint8Array(parts[0]), mime: getMimeForFormat(format) });
+  }
+
+  const concatTask = async () => {
+    if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
+    const core = await getCore();
+    if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
+
+    const id = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const fmt = String(format || "mp4").toLowerCase();
+    const partNames = [];
+    const listName = `list_${id}.txt`;
+    const outName = `out_${id}.${fmt === "opus" ? "ogg" : fmt}`;
+
+    const tailLogs = [];
+    core.setLogger(({ message }) => {
+      if (message) {
+        tailLogs.push(message);
+        if (tailLogs.length > 20) tailLogs.shift();
+      }
+    });
+    core.setProgress(({ progress }) => {
+      if (typeof onProgress === "function" && Number.isFinite(progress)) {
+        onProgress(Math.max(0, Math.min(1, progress)));
+      }
+    });
+
+    try {
+      const listLines = [];
+      for (let i = 0; i < parts.length; i++) {
+        const name = `p_${id}_${i}.mp4`;
+        partNames.push(name);
+        core.FS.writeFile(name, parts[i]);
+        listLines.push(`file '${name}'`);
+      }
+      core.FS.writeFile(listName, new TextEncoder().encode(listLines.join("\n") + "\n"));
+
+      const execSafe = (args) => {
+        core.reset();
+        try {
+          return core.exec(...args);
+        } catch (execErr) {
+          if (execErr instanceof WebAssembly.RuntimeError || /memory access|unreachable/i.test(String(execErr?.message))) {
+            corePromise = null;
+          }
+          throw execErr;
+        }
+      };
+
+      const copyArgs = [
+        "-hide_banner", "-loglevel", "error",
+        "-f", "concat", "-safe", "0", "-i", listName,
+        "-c", "copy", "-movflags", "+faststart", "-f", "mp4", outName,
+      ];
+      let ret = execSafe(copyArgs);
+      if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
+
+      if (ret !== 0) {
+        try { core.FS.unlink(outName); } catch { /* ignore */ }
+        tailLogs.length = 0;
+        const reencodeArgs = [
+          "-hide_banner", "-loglevel", "error",
+          "-f", "concat", "-safe", "0", "-i", listName,
+          "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+          "-c:a", "aac", "-b:a", "160k",
+          "-movflags", "+faststart", "-f", "mp4", outName,
+        ];
+        ret = execSafe(reencodeArgs);
+        if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
+      }
+
+      if (ret !== 0) {
+        throw new Error(`FFmpeg WASM concat exited with code ${ret}${tailLogs.length ? `: ${tailLogs.slice(-3).join(" | ")}` : ""}`);
+      }
+      return {
+        bytes: new Uint8Array(core.FS.readFile(outName)),
+        mime: getMimeForFormat(fmt),
+      };
+    } finally {
+      for (const name of partNames) {
+        try { core.FS.unlink(name); } catch { /* ignore */ }
+      }
+      try { core.FS.unlink(listName); } catch { /* ignore */ }
+      try { core.FS.unlink(outName); } catch { /* ignore */ }
+      core.setLogger(() => {});
+      core.setProgress(() => {});
+    }
+  };
+
+  const next = wasmQueue.then(concatTask, concatTask);
+  wasmQueue = next.catch(() => {});
+  return next;
+}

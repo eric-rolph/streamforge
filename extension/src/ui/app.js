@@ -2,12 +2,14 @@ import { buildCurlCommand, buildFfmpegCommand, buildYtDlpCommand } from "../core
 import { COMPANION_FORMATS, COMPANION_HW_FORMATS, MSG } from "../core/constants.js";
 import { formatBitrate, formatBytes, formatDuration } from "../core/media-classifier.js";
 import { icon } from "./icons.js";
+import { buildTransferThumbItem, canAutoplayThumb, ThumbPlayerManager } from "./thumb-player.js";
 
 const isPopup = document.body.classList.contains("mode-popup");
 const appEl = document.getElementById("app");
 
 const ui = {
   view: "media", // "media" | "queue" | "gallery" | "history"
+  prevView: "media",
   scope: "tab", // "tab" | "all"
   filter: "all", // "all" | "video" | "audio" | "streams" | "subtitles"
   search: "",
@@ -37,6 +39,11 @@ const ui = {
   hlsPreviewErrors: new Map(),
   pageRecording: false,
   companionModalReason: "",
+  panelHovered: false,
+  manualScrollUntil: 0,
+  autoScrolling: false,
+  lastFollowedId: "",
+  frozenOrderIds: [],
   toastText: "",
   toastTimer: null,
   state: {
@@ -132,6 +139,7 @@ async function refreshState() {
 let thumbQueueRunning = 0;
 const thumbQueue = [];
 const preservedPreviewVideos = new Map();
+const thumbPlayers = new ThumbPlayerManager({ maxConcurrent: 3, sendMsg });
 
 function stashPreviewVideos(container) {
   preservedPreviewVideos.clear();
@@ -142,7 +150,7 @@ function stashPreviewVideos(container) {
 }
 
 function needsAutoThumbnail(item, videoCountOnTab) {
-  if (!item || item.isDrm || item.isRawSegment || item.kind === "audio" || item.kind === "subtitle") return false;
+  if (!item || item.isDrm || item.isRawSegment || item.kind === "audio" || item.kind === "subtitle" || item.isAudioOnly) return false;
   if (item.poster && !(item.posterSource === "page-meta" && videoCountOnTab > 1)) return false;
   return true;
 }
@@ -262,12 +270,13 @@ function getScopedMedia() {
   const showRaw = Boolean(ui.state.settings?.showRawSegments);
   const q = ui.search.trim().toLowerCase();
 
-  return source.filter((item) => {
+  const filtered = source.filter((item) => {
     if (item.isRawSegment && !showRaw) return false;
-    if (ui.filter === "video" && !(item.kind === "video" || item.kind === "hls-master" || item.kind === "hls-media" || item.kind === "dash-mpd")) {
+    if (ui.filter === "onscreen" && !item.domActive) return false;
+    if (ui.filter === "video" && (!(item.kind === "video" || item.kind === "hls-master" || item.kind === "hls-media" || item.kind === "dash-mpd") || item.isAudioOnly)) {
       return false;
     }
-    if (ui.filter === "audio" && item.kind !== "audio") return false;
+    if (ui.filter === "audio" && item.kind !== "audio" && !item.isAudioOnly) return false;
     if (ui.filter === "streams" && !(item.kind === "hls-master" || item.kind === "hls-media" || item.kind === "dash-mpd")) {
       return false;
     }
@@ -278,6 +287,15 @@ function getScopedMedia() {
     }
     return true;
   });
+
+  // In Side Panel, freeze card order while user hovers or scrolls manually so buttons never jump
+  if (!isPopup && (ui.panelHovered || Date.now() < ui.manualScrollUntil) && ui.frozenOrderIds.length > 0) {
+    const rank = new Map(ui.frozenOrderIds.map((id, idx) => [id, idx]));
+    filtered.sort((a, b) => (rank.has(a.id) ? rank.get(a.id) : 1e9) - (rank.has(b.id) ? rank.get(b.id) : 1e9));
+  } else {
+    ui.frozenOrderIds = filtered.map((it) => it.id);
+  }
+  return filtered;
 }
 
 function getVariants(item) {
@@ -379,7 +397,7 @@ function renderTopbar() {
       onClick: isTurbo
         ? undefined
         : () => {
-            ui.companionModalReason = "Upgrade to the optional free local FFmpeg Companion for NVIDIA NVENC GPU encoding, files over 256 MB, and yt-dlp.";
+            ui.companionModalReason = "Upgrade to the optional free local FFmpeg Companion for NVIDIA NVENC GPU encoding and files over 256 MB.";
             render();
           },
     },
@@ -403,11 +421,13 @@ function renderTopbar() {
         class: "icon-btn",
         title: "Rescan page media",
         "aria-label": "Rescan page media",
-        onClick: async () => {
-          await sendMsg(MSG.RESCAN_TAB);
-          await refreshState();
-          showToast("Rescanned page");
-        },
+      onClick: async () => {
+        const res = await sendMsg(MSG.RESCAN_TAB);
+        await refreshState();
+        if (res?.needsPageReload) showToast("Reload this tab once to attach StreamForge");
+        else if (res?.restrictedReason) showToast(res.restrictedReason);
+        else showToast("Rescanned page");
+      },
       },
       [icon("refresh", 14)]
     ),
@@ -518,8 +538,11 @@ function renderNavTabs() {
 }
 
 function renderFilterBar() {
+  const source = ui.scope === "all" ? ui.state.allItems || [] : ui.state.tabItems || [];
+  const onScreenCount = source.filter((it) => !it.isRawSegment && it.domActive).length;
   const filters = [
     ["all", "All"],
+    ["onscreen", onScreenCount > 0 ? `On screen (${onScreenCount})` : "On screen"],
     ["video", "Video"],
     ["streams", "Streams"],
     ["audio", "Audio"],
@@ -602,6 +625,24 @@ function renderFilterBar() {
         },
         [icon("cpu", 12), mse.armed ? `Save ${formatBytes((mse.videoBytes || 0) + (mse.audioBytes || 0)) || "MSE"}` : "MSE"]
       ),
+      !isPopup
+        ? h(
+            "button",
+            {
+              class: `btn-ghost ${ui.state.settings?.followPageScroll !== false ? "is-active" : ""}`,
+              id: "sf-follow-toggle",
+              title: "Auto-follow the video currently visible on the page",
+              onClick: async () => {
+                const next = ui.state.settings?.followPageScroll === false;
+                ui.state.settings = { ...ui.state.settings, followPageScroll: next };
+                await sendMsg(MSG.SET_SETTINGS, { settings: { followPageScroll: next } });
+                showToast(next ? "Following page scroll" : "Follow paused");
+                render();
+              },
+            },
+            [icon("eye", 12), "Follow"]
+          )
+        : null,
       h(
         "button",
         {
@@ -683,6 +724,28 @@ function renderIngestAndBatchBars() {
   return nodes;
 }
 
+function resolveDefaultAudioIndex(audioTracks, activeVar) {
+  if (!audioTracks?.length) return 0;
+  if (activeVar?.audioGroupId) {
+    const grp = audioTracks.findIndex((a) => a.groupId === activeVar.audioGroupId);
+    if (grp >= 0) return grp;
+  }
+  const def = audioTracks.findIndex((a) => a.isDefault);
+  if (def >= 0) return def;
+  return audioTracks.length - 1;
+}
+
+function formatAudioTrackLabel(a, idx, allTracks) {
+  const base = a.name || a.language || String(idx + 1);
+  const dupCount = allTracks.filter((t) => (t.name || t.language || "") === (a.name || a.language || "")).length;
+  if (dupCount > 1 && a.groupId) {
+    const m = /(\d{4,7})/.exec(a.groupId);
+    if (m) return `${base} · ${Math.round(Number(m[1]) / 1000)} kbps`;
+    return `${base} (${a.groupId})`;
+  }
+  return base;
+}
+
 function renderMediaStrip(item) {
   const variants = getVariants(item);
   const audioTracks = getAudioTracks(item);
@@ -691,9 +754,10 @@ function renderMediaStrip(item) {
 
   const vIdx = Math.min(ui.selectedVariant.get(item.id) ?? 0, Math.max(0, variants.length - 1));
   const activeVar = variants[vIdx] || null;
-  const defaultFmt = item.kind === "audio" ? "m4a" : item.kind === "subtitle" ? "srt" : "mp4";
+  const defaultFmt = item.kind === "audio" || item.isAudioOnly ? "m4a" : item.kind === "subtitle" ? "srt" : "mp4";
   const fmt = ui.selectedFormat.get(item.id) || defaultFmt;
-  const aIdx = ui.selectedAudio.get(item.id) ?? 0;
+  const rawAIdx = ui.selectedAudio.has(item.id) ? ui.selectedAudio.get(item.id) : resolveDefaultAudioIndex(audioTracks, activeVar);
+  const aIdx = Math.min(Math.max(0, rawAIdx), Math.max(0, audioTracks.length - 1));
   const activeAudio = audioTracks[aIdx] || null;
   const sIdxStr = ui.selectedSub.get(item.id) ?? "";
   const activeSub = sIdxStr !== "" ? subTracks[Number(sIdxStr)] : null;
@@ -705,12 +769,23 @@ function renderMediaStrip(item) {
   const isHlsOrDash = item.kind === "hls-master" || item.kind === "hls-media" || item.kind === "dash-mpd";
   void isHlsOrDash;
   const canTrim = !item.isDrm && !item.isLive && item.kind !== "subtitle";
-  const isDirectPlayable = !item.isDrm && /\.(mp4|webm|mov|m4a|mp3|ogg)(\?|$)/i.test(activeVar?.url || item.url);
-  const isHlsStream = !item.isDrm && (item.kind === "hls-master" || item.kind === "hls-media");
+  const isDirectPlayable =
+    !item.isDrm &&
+    (item.kind === "video" ||
+      item.kind === "audio" ||
+      /\.(mp4|webm|mov|m4a|mp3|ogg)(\?|$)/i.test(activeVar?.url || item.url));
+  const isHlsStream = !item.isDrm && !item.isAudioOnly && (item.kind === "hls-master" || item.kind === "hls-media" || item.kind === "dash-mpd");
   const canInlinePreview = isDirectPlayable || isHlsStream;
 
   const badges = [h("span", { class: "badge is-kind", text: kindBadgeLabel(item) })];
-  if (item.domMatched) badges.push(h("span", { class: "badge is-onpage", text: "On page" }));
+  if (item.domMatched) {
+    badges.push(
+      h("span", {
+        class: "badge is-onpage",
+        text: item.domPlaying ? "Playing" : item.domActive ? "In view" : "On page",
+      })
+    );
+  }
   const resText = activeVar?.resolution || item.resolution;
   if (resText) badges.push(h("span", { class: "badge is-res", text: resText }));
   const codecText = activeVar?.codecLabel || item.codecLabel;
@@ -734,7 +809,7 @@ function renderMediaStrip(item) {
   const isThumbLoading = ui.thumbLoadingIds.has(item.id);
   const thumbContent = item.poster
     ? h("img", { src: item.poster, alt: "", loading: "lazy" })
-    : icon(item.kind === "audio" ? "music" : item.kind === "subtitle" ? "subtitles" : "film", 20);
+    : icon(item.kind === "audio" || item.isAudioOnly ? "music" : item.kind === "subtitle" ? "subtitles" : "film", 20);
   const playHint = canInlinePreview
     ? h("span", { class: "thumb-play-hint", "aria-hidden": "true" }, [icon("play", 12)])
     : null;
@@ -761,18 +836,28 @@ function renderMediaStrip(item) {
       return;
     }
     const isSub = item.kind === "subtitle";
+    const liveVIdx = Math.min(ui.selectedVariant.get(item.id) ?? 0, Math.max(0, variants.length - 1));
+    const liveVar = variants[liveVIdx] || null;
+    const liveFmt = ui.selectedFormat.get(item.id) || defaultFmt;
+    const rawLiveA = ui.selectedAudio.has(item.id)
+      ? ui.selectedAudio.get(item.id)
+      : resolveDefaultAudioIndex(audioTracks, liveVar);
+    const liveAudio = audioTracks[Math.min(Math.max(0, rawLiveA), Math.max(0, audioTracks.length - 1))] || null;
+    const liveTrim = ui.trimValues.get(item.id) || { start: "", end: "" };
+    const liveSubIdx = ui.selectedSub.get(item.id) ?? "";
+    const liveSub = liveSubIdx !== "" ? subTracks[Number(liveSubIdx)] : null;
     const res = await sendMsg(MSG.START_DOWNLOAD, {
       item,
-      variant: activeVar,
-      variantUrl: activeVar?.url || item.url,
-      audioTrack: activeAudio,
-      subtitleTrack: isSub ? { url: item.url, language: "sub" } : activeSub,
-      format: fmt,
-      trimStart: isTrimOpen ? trimState.start : "",
-      trimEnd: isTrimOpen ? trimState.end : "",
+      variant: liveVar,
+      variantUrl: liveVar?.url || item.url,
+      audioTrack: liveAudio,
+      subtitleTrack: isSub ? { url: item.url, language: "sub" } : liveSub,
+      format: liveFmt,
+      trimStart: ui.trimOpenIds.has(item.id) ? liveTrim.start : "",
+      trimEnd: ui.trimOpenIds.has(item.id) ? liveTrim.end : "",
       subtitleOnly: isSub,
-      convertSubtitleToSrt: isSub && fmt === "srt",
-      targetSubtitleFormat: isSub ? fmt : "",
+      convertSubtitleToSrt: isSub && liveFmt === "srt",
+      targetSubtitleFormat: isSub ? liveFmt : "",
     });
     if (!res.ok) {
       const errText = String(res.error || "Download failed to start");
@@ -799,6 +884,7 @@ function renderMediaStrip(item) {
           "aria-label": "Select quality",
           onChange: (e) => {
             ui.selectedVariant.set(item.id, Number(e.target.value));
+            ui.selectedAudio.delete(item.id);
             renderContentOnly();
           },
         },
@@ -828,7 +914,7 @@ function renderMediaStrip(item) {
           h("option", {
             value: String(idx),
             selected: idx === aIdx,
-            text: `Audio: ${a.name || a.language || idx + 1}`,
+            text: `Audio: ${formatAudioTrackLabel(a, idx, audioTracks)}`,
           })
         )
       )
@@ -905,7 +991,7 @@ function renderMediaStrip(item) {
           "button",
           {
             class: `btn-icon-sq ${isPreviewOpen ? "is-active" : ""}`,
-            title: isHlsStream ? "Generate inline HLS preview clip" : "Inline video preview & PNG frame grabber",
+            title: isHlsStream ? "Generate inline stream preview clip" : "Inline video preview & PNG frame grabber",
             "aria-label": "Preview video",
             onClick: () => toggleInlinePreview(item, activeVar, isHlsStream),
           },
@@ -954,7 +1040,8 @@ function renderMediaStrip(item) {
             value: trimState.start,
             "aria-label": "Start time",
             onInput: (e) => {
-              ui.trimValues.set(item.id, { ...trimState, start: e.target.value });
+              const cur = ui.trimValues.get(item.id) || { start: "", end: "" };
+              ui.trimValues.set(item.id, { ...cur, start: e.target.value });
             },
           }),
           h("span", { text: "to" }),
@@ -965,7 +1052,8 @@ function renderMediaStrip(item) {
             value: trimState.end,
             "aria-label": "End time",
             onInput: (e) => {
-              ui.trimValues.set(item.id, { ...trimState, end: e.target.value });
+              const cur = ui.trimValues.get(item.id) || { start: "", end: "" };
+              ui.trimValues.set(item.id, { ...cur, end: e.target.value });
             },
           }),
         ])
@@ -1063,17 +1151,26 @@ function renderMediaStrip(item) {
             "button",
             {
               class: "btn-ghost",
-              onClick: () =>
+              onClick: () => {
+                const liveVIdx = Math.min(ui.selectedVariant.get(item.id) ?? 0, Math.max(0, variants.length - 1));
+                const liveVar = variants[liveVIdx] || null;
+                const liveFmt = ui.selectedFormat.get(item.id) || defaultFmt;
+                const rawLiveA = ui.selectedAudio.has(item.id)
+                  ? ui.selectedAudio.get(item.id)
+                  : resolveDefaultAudioIndex(audioTracks, liveVar);
+                const liveAudio = audioTracks[Math.min(Math.max(0, rawLiveA), Math.max(0, audioTracks.length - 1))] || null;
+                const liveTrim = ui.trimValues.get(item.id) || { start: "", end: "" };
                 copyText(
                   buildFfmpegCommand(item, {
-                    variantUrl: activeVar?.url,
-                    audioUrl: activeAudio?.url,
-                    format: fmt,
-                    trimStart: trimState.start,
-                    trimEnd: trimState.end,
+                    variantUrl: liveVar?.url,
+                    audioUrl: liveAudio?.url,
+                    format: liveFmt,
+                    trimStart: liveTrim.start,
+                    trimEnd: liveTrim.end,
                   }),
                   "Copied ffmpeg command"
-                ),
+                );
+              },
             },
             [icon("terminal", 12), "Copy ffmpeg"]
           ),
@@ -1081,8 +1178,21 @@ function renderMediaStrip(item) {
             "button",
             {
               class: "btn-ghost",
-              onClick: () =>
-                copyText(buildYtDlpCommand(item, { variantUrl: activeVar?.url, format: fmt }), "Copied yt-dlp command"),
+              onClick: () => {
+                const liveVIdx = Math.min(ui.selectedVariant.get(item.id) ?? 0, Math.max(0, variants.length - 1));
+                const liveVar = variants[liveVIdx] || null;
+                const liveFmt = ui.selectedFormat.get(item.id) || defaultFmt;
+                const liveTrim = ui.trimValues.get(item.id) || { start: "", end: "" };
+                copyText(
+                  buildYtDlpCommand(item, {
+                    variantUrl: liveVar?.url,
+                    format: liveFmt,
+                    trimStart: liveTrim.start,
+                    trimEnd: liveTrim.end,
+                  }),
+                  "Copied yt-dlp command"
+                );
+              },
             },
             [icon("terminal", 12), "Copy yt-dlp"]
           ),
@@ -1140,7 +1250,8 @@ function renderMediaStrip(item) {
       ])
     : null;
 
-  return h("article", { class: `media-strip ${item.isDrm ? "is-drm" : ""}` }, [
+  const isInViewSpotlight = Boolean(item.domActive && item.id === ui.state.activeViewportItemId);
+  return h("article", { class: `media-strip ${item.isDrm ? "is-drm" : ""} ${isInViewSpotlight ? "is-in-view" : ""}`, "data-item-id": item.id }, [
     h("div", { class: "media-top" }, [
       ui.batchMode && !item.isDrm
         ? h("input", {
@@ -1161,8 +1272,18 @@ function renderMediaStrip(item) {
           class: `thumb-wrap ${canInlinePreview ? "is-clickable" : ""} ${isThumbLoading ? "is-loading" : ""}`,
           title: canInlinePreview ? "Click to preview clip" : undefined,
           onClick: canInlinePreview ? () => toggleInlinePreview(item, activeVar, isHlsStream) : undefined,
+          onMouseenter: canAutoplayThumb(item, ui.state.settings) ? () => thumbPlayers.setHovered(item.id) : undefined,
+          onMouseleave: canAutoplayThumb(item, ui.state.settings) ? () => thumbPlayers.setHovered(null) : undefined,
         },
-        [thumbContent, playHint, durOverlay]
+        [
+          thumbContent,
+          canAutoplayThumb(item, ui.state.settings) ? thumbPlayers.getOrCreateVideo(item) : null,
+          canAutoplayThumb(item, ui.state.settings)
+            ? h("div", { class: "thumb-progress" }, [h("span", { class: "thumb-progress-fill" })])
+            : null,
+          playHint,
+          durOverlay,
+        ]
       ),
       h("div", { class: "media-meta" }, [
         h("h3", { class: "media-title", text: item.title || "Untitled media" }),
@@ -1182,9 +1303,170 @@ function renderMediaStrip(item) {
   ]);
 }
 
+function renderNowViewingSpotlight(items) {
+  if (ui.scope !== "tab" || ui.search || ui.filter !== "all") return null;
+  const playableCount = items.filter((i) => !i.isRawSegment && !i.isDrm && i.kind !== "subtitle").length;
+  if (playableCount < 2) return null;
+  const activeId = ui.state.activeViewportItemId;
+  if (!activeId) return null;
+  const activeItem = items.find((i) => i.id === activeId);
+  if (!activeItem) return null;
+
+  return h("div", { id: "sf-now-viewing", class: "now-viewing-strip" }, [
+    h("span", { class: `nv-dot ${activeItem.domPlaying ? "is-playing" : ""}` }),
+    h("div", { class: "nv-meta" }, [
+      h("span", { class: "nv-label", text: activeItem.domPlaying ? "PLAYING" : "IN VIEW" }),
+      h("span", { class: "nv-title", text: activeItem.title || "Current video" }),
+    ]),
+    activeItem.resolution ? h("span", { class: "badge is-res", text: activeItem.resolution }) : null,
+    h(
+      "button",
+      {
+        class: "btn-ghost nv-btn",
+        title: "Scroll to this video in the list",
+        onClick: () => {
+          const card = document.querySelector(`[data-item-id="${CSS.escape(activeItem.id)}"]`);
+          if (card) {
+            ui.autoScrolling = true;
+            card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            setTimeout(() => (ui.autoScrolling = false), 450);
+          }
+        },
+      },
+      [icon("chevronDown", 11), "Jump"]
+    ),
+    !activeItem.isDrm
+      ? h(
+          "button",
+          {
+            class: "btn-primary nv-btn",
+            onClick: async () => {
+              const res = await sendMsg(MSG.START_DOWNLOAD, {
+                item: activeItem,
+                format: activeItem.kind === "audio" || activeItem.isAudioOnly ? "m4a" : "mp4",
+              });
+              showToast(res.ok ? "Added to download queue" : res.error || "Download failed");
+              if (res.ok) await refreshState();
+            },
+          },
+          [icon("download", 11), "Save"]
+        )
+      : null,
+  ]);
+}
+
+function renderTransferThumb(entry, prefix) {
+  const thumbItem = buildTransferThumbItem(entry, prefix);
+  const canPlay = Boolean(thumbItem && canAutoplayThumb(thumbItem, ui.state.settings));
+  const fmt = String(entry.format || "").toLowerCase();
+  const iconName =
+    entry.kind === "audio" || entry.isAudioOnly || ["mp3", "m4a", "flac", "wav", "opus", "aac", "ogg"].includes(fmt)
+      ? "music"
+      : entry.kind === "subtitle" || ["srt", "vtt", "ass", "ssa", "txt"].includes(fmt)
+        ? "subtitles"
+        : ["jpg", "jpeg", "png", "webp", "avif", "gif"].includes(fmt)
+          ? "image"
+          : "film";
+  const isRec = entry.status === "recording";
+  return h(
+    "div",
+    {
+      class: "job-thumb",
+      onMouseenter: canPlay ? () => thumbPlayers.setHovered(thumbItem.id) : undefined,
+      onMouseleave: canPlay ? () => thumbPlayers.setHovered(null) : undefined,
+    },
+    [
+      entry.poster ? h("img", { src: entry.poster, alt: "", loading: "lazy" }) : icon(iconName, 16),
+      canPlay ? thumbPlayers.getOrCreateVideo(thumbItem) : null,
+      canPlay ? h("div", { class: "thumb-progress" }, [h("span", { class: "thumb-progress-fill" })]) : null,
+      isRec
+        ? h("span", { class: "thumb-duration is-live", text: "LIVE" })
+        : entry.duration > 0
+          ? h("span", { class: "thumb-duration", text: formatDuration(entry.duration) })
+          : null,
+    ]
+  );
+}
+
+function syncFollowAndThumbnails(main, scoped) {
+  if (ui.view === "media") {
+    const activeId = ui.state.activeViewportItemId || null;
+    thumbPlayers.syncMounted(main, scoped, ui.state.settings, ui.previewOpenIds, activeId);
+    if (
+      !isPopup &&
+      ui.state.settings?.followPageScroll !== false &&
+      !ui.panelHovered &&
+      Date.now() >= ui.manualScrollUntil &&
+      !ui.search &&
+      ui.filter === "all" &&
+      activeId &&
+      activeId !== ui.lastFollowedId
+    ) {
+      const card = main.querySelector(`[data-item-id="${CSS.escape(activeId)}"]`);
+      if (card) {
+        ui.lastFollowedId = activeId;
+        ui.autoScrolling = true;
+        card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        setTimeout(() => (ui.autoScrolling = false), 450);
+      }
+    }
+  } else if (ui.view === "queue") {
+    const queueThumbItems = (ui.state.downloads || []).map((j) => buildTransferThumbItem(j, "job")).filter(Boolean);
+    thumbPlayers.syncMounted(main, queueThumbItems, ui.state.settings);
+  } else if (ui.view === "history") {
+    const histThumbItems = (ui.state.history || []).map((e) => buildTransferThumbItem(e, "hist")).filter(Boolean);
+    thumbPlayers.syncMounted(main, histThumbItems, ui.state.settings);
+  } else {
+    thumbPlayers.pauseAll();
+  }
+}
+
 function renderMediaView() {
   const items = getScopedMedia();
   if (!items.length) {
+    if (ui.state.restrictedReason) {
+      return [h("div", { class: "empty-state" }, [
+        h("div", { class: "empty-icon" }, [icon("lock", 20)]),
+        h("p", { class: "empty-title", text: "Restricted page" }),
+        h("p", { class: "empty-desc", text: ui.state.restrictedReason }),
+      ])];
+    }
+    if (ui.state.needsPageReload) {
+      return [h("div", { class: "empty-state" }, [
+        h("div", { class: "empty-icon" }, [icon("refresh", 20)]),
+        h("p", { class: "empty-title", text: "Reload this tab once to detect videos" }),
+        h("p", {
+          class: "empty-desc",
+          text: "This tab was already open before StreamForge loaded or reloaded. One quick reload attaches detection for looping and streaming videos (X, Instagram, TikTok, Reddit, and more).",
+        }),
+        h("div", { class: "inspector-actions", style: "justify-content:center;" }, [
+          h(
+            "button",
+            {
+              class: "btn-primary",
+              onClick: async () => {
+                await sendMsg(MSG.RELOAD_TAB);
+                showToast("Reloading tab…");
+                setTimeout(() => refreshState(), 1400);
+              },
+            },
+            [icon("refresh", 13), "Reload tab"]
+          ),
+          h(
+            "button",
+            {
+              class: "btn-ghost",
+              onClick: async () => {
+                const res = await sendMsg(MSG.RESCAN_TAB);
+                await refreshState();
+                showToast(res?.needsPageReload ? "Reload this tab once to attach StreamForge" : "Rescanned page");
+              },
+            },
+            [icon("search", 13), "Scan this page"]
+          ),
+        ]),
+      ])];
+    }
     return [h("div", { class: "empty-state" }, [
       h("div", { class: "empty-icon" }, [icon("film", 20)]),
       h("p", { class: "empty-title", text: "No media detected yet" }),
@@ -1197,8 +1479,9 @@ function renderMediaView() {
         {
           class: "btn-ghost",
           onClick: async () => {
-            await sendMsg(MSG.RESCAN_TAB);
+            const res = await sendMsg(MSG.RESCAN_TAB);
             await refreshState();
+            if (res?.needsPageReload) showToast("Reload this tab once to attach StreamForge");
           },
         },
         [icon("refresh", 13), "Scan this page"]
@@ -1206,7 +1489,9 @@ function renderMediaView() {
     ])];
   }
   requestMissingThumbnails(items);
-  return items.map((item) => renderMediaStrip(item));
+  const spotlight = renderNowViewingSpotlight(items);
+  const cards = items.map((item) => renderMediaStrip(item));
+  return spotlight ? [spotlight, ...cards] : cards;
 }
 
 function renderQueueView() {
@@ -1342,12 +1627,18 @@ function renderQueueView() {
     }
 
     return h("div", { class: "job-card" }, [
-      h("div", { class: "job-head" }, [
-        h("span", { class: "job-title", text: job.filename || job.title }),
-        h("span", {
-          class: `badge ${job.engine === "turbo" ? "is-turbo" : ""}`,
-          text: job.engine === "turbo" ? "RANGE" : (job.format || "MP4").toUpperCase(),
-        }),
+      h("div", { class: "job-top" }, [
+        renderTransferThumb(job, "job"),
+        h("div", { class: "job-meta" }, [
+          h("div", { class: "job-head" }, [
+            h("span", { class: "job-title", text: job.filename || job.title }),
+            h("span", {
+              class: `badge ${job.engine === "turbo" ? "is-turbo" : ""}`,
+              text: job.engine === "turbo" ? "RANGE" : (job.format || "MP4").toUpperCase(),
+            }),
+          ]),
+          job.resolution ? h("div", { class: "badge-row" }, [h("span", { class: "badge is-res", text: job.resolution })]) : null,
+        ]),
       ]),
       job.speedHistory?.length ? renderSparklineSvg(job.speedHistory) : null,
       job.chunkStates?.length ? renderHeatmap(job.chunkStates) : null,
@@ -1387,6 +1678,7 @@ function renderGalleryView() {
       icon("search", 13),
       h("input", {
         type: "search",
+        id: "sf-gallery-search",
         class: "search-input",
         placeholder: "Search image name or URL",
         value: ui.gallerySearch,
@@ -1571,13 +1863,18 @@ function renderHistoryView() {
 
   const rows = history.map((entry) =>
     h("div", { class: "job-card" }, [
-      h("div", { class: "job-head" }, [
-        h("span", { class: "job-title", text: entry.filename || entry.title }),
-        h("span", { class: "badge", text: (entry.format || "MP4").toUpperCase() }),
-      ]),
-      h("div", { class: "job-stats" }, [
-        h("span", { text: [entry.resolution, formatBytes(entry.sizeBytes)].filter(Boolean).join(" · ") || "Saved" }),
-        h("span", { text: formatTimeAgo(entry.completedAt) }),
+      h("div", { class: "job-top" }, [
+        renderTransferThumb(entry, "hist"),
+        h("div", { class: "job-meta" }, [
+          h("div", { class: "job-head" }, [
+            h("span", { class: "job-title", text: entry.filename || entry.title }),
+            h("span", { class: "badge", text: (entry.format || "MP4").toUpperCase() }),
+          ]),
+          h("div", { class: "job-stats" }, [
+            h("span", { text: [entry.resolution, formatBytes(entry.sizeBytes)].filter(Boolean).join(" · ") || "Saved" }),
+            h("span", { text: formatTimeAgo(entry.completedAt) }),
+          ]),
+        ]),
       ]),
       h("div", { class: "job-actions" }, [
         entry.url
@@ -1596,6 +1893,10 @@ function renderHistoryView() {
                       ext: entry.format || "mp4",
                       headers: entry.headers || {},
                       poster: entry.poster || "",
+                      previewUrl: entry.previewUrl || "",
+                      previewKind: entry.previewKind || "",
+                      duration: Number(entry.duration) || 0,
+                      isAudioOnly: Boolean(entry.isAudioOnly),
                     },
                     format: entry.format || "mp4",
                   });
@@ -1692,6 +1993,8 @@ function renderToast() {
 function renderContentOnly() {
   const main = document.getElementById("sf-main-content");
   if (!main) return render();
+  const galFocused = document.activeElement?.id === "sf-gallery-search";
+  const galSel = galFocused ? document.activeElement.selectionStart : 0;
   const scrollTop = main.scrollTop;
   stashPreviewVideos(main);
   main.replaceChildren();
@@ -1705,6 +2008,14 @@ function renderContentOnly() {
   }
   preservedPreviewVideos.clear();
   main.scrollTop = scrollTop;
+  if (galFocused) {
+    const inp = document.getElementById("sf-gallery-search");
+    if (inp) {
+      inp.focus();
+      try { inp.setSelectionRange(galSel, galSel); } catch { /* ignore */ }
+    }
+  }
+  syncFollowAndThumbnails(main, getScopedMedia());
 }
 
 function renderCompanionModal() {
@@ -1717,7 +2028,7 @@ function renderCompanionModal() {
         h("button", { class: "btn-icon-sq", "aria-label": "Close", onClick: () => { ui.companionModalReason = ""; render(); } }, [icon("x", 13)]),
       ]),
       h("p", { class: "sf-modal-body", text: ui.companionModalReason }),
-      h("p", { class: "sf-modal-note", text: "Bundled ffmpeg.wasm already handles MP4, M4A, MKV, MOV, WebM, GIF, MP3, FLAC, WAV, Opus, trimming, and loudnorm with zero install. Add the free native companion for NVIDIA NVENC, files over 256 MB, and yt-dlp." }),
+      h("p", { class: "sf-modal-note", text: "Bundled ffmpeg.wasm already handles MP4, M4A, MKV, MOV, WebM, GIF, MP3, FLAC, WAV, Opus, trimming, and loudnorm with zero install. Add the free native companion for NVIDIA NVENC GPU encoding and files over 256 MB." }),
       h("div", { class: "url-box", text: cmd }),
       h("div", { class: "sf-modal-actions" }, [
         h("button", { class: "btn-ghost", onClick: () => copyText(cmd, "Copied install command") }, [icon("copy", 12), "Copy command"]),
@@ -1743,6 +2054,8 @@ function renderCompanionModal() {
 function render() {
   const searchFocused = document.activeElement?.id === "sf-search-input";
   const selStart = searchFocused ? document.activeElement.selectionStart : 0;
+  const prevScrollTop = ui.view === ui.prevView ? document.getElementById("sf-main-content")?.scrollTop || 0 : 0;
+  ui.prevView = ui.view;
 
   stashPreviewVideos(appEl);
   appEl.replaceChildren();
@@ -1754,6 +2067,13 @@ function render() {
   }
 
   const main = h("main", { id: "sf-main-content", class: "content" });
+  main.addEventListener(
+    "scroll",
+    () => {
+      if (!ui.autoScrolling) ui.manualScrollUntil = Date.now() + 4000;
+    },
+    { passive: true }
+  );
   let nodes = [];
   if (ui.view === "media") nodes = renderMediaView();
   else if (ui.view === "queue") nodes = renderQueueView();
@@ -1764,6 +2084,7 @@ function render() {
   }
   preservedPreviewVideos.clear();
   appEl.appendChild(main);
+  if (prevScrollTop > 0) main.scrollTop = prevScrollTop;
 
   const bar = renderTransferBar();
   if (bar) appEl.appendChild(bar);
@@ -1781,8 +2102,16 @@ function render() {
       }
     }
   }
+  syncFollowAndThumbnails(main, getScopedMedia());
   renderToast();
 }
+
+appEl.addEventListener("mouseenter", () => {
+  ui.panelHovered = true;
+});
+appEl.addEventListener("mouseleave", () => {
+  ui.panelHovered = false;
+});
 
 chrome.runtime.onMessage?.addListener((msg) => {
   if (msg?.type === MSG.STATE_UPDATED) {
@@ -1791,6 +2120,7 @@ chrome.runtime.onMessage?.addListener((msg) => {
 });
 
 window.addEventListener("unload", () => {
+  thumbPlayers.destroy();
   for (const blobUrl of ui.hlsPreviewUrls.values()) {
     chrome.runtime.sendMessage({ type: MSG.OFFSCREEN_RELEASE_BLOB, blobUrl }).catch(() => {});
   }

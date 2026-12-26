@@ -73,12 +73,50 @@ export function parseContentDispositionFilename(headerValue) {
   return (plainMatch?.[1] || plainMatch?.[2] || plainMatch?.[3] || "").trim();
 }
 
+export function stripByteSliceParams(url) {
+  try {
+    const u = new URL(url);
+    const hasStart = u.searchParams.has("bytestart");
+    const hasEnd = u.searchParams.has("byteend");
+    if (!hasStart && !hasEnd) return { cleanUrl: url, wasByteSliced: false };
+    u.searchParams.delete("bytestart");
+    u.searchParams.delete("byteend");
+    return { cleanUrl: u.href, wasByteSliced: true };
+  } catch {
+    return { cleanUrl: url, wasByteSliced: false };
+  }
+}
+
+export function decodeMetaEfgHint(url) {
+  const empty = { isAudio: false, resolutionHint: "", assetId: "" };
+  try {
+    const u = new URL(url);
+    const raw = u.searchParams.get("efg");
+    if (!raw || raw.length > 2048) return empty;
+    const norm = raw.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = norm + "=".repeat((4 - (norm.length % 4)) % 4);
+    const decoded = atob(padded);
+    const json = JSON.parse(decoded);
+    const tag = String(json?.vencode_tag || json?.encode_tag || "");
+    const isAudio = /audio|heaac|aac_vbr/i.test(tag);
+    let resolutionHint = "";
+    if (!isAudio && tag) {
+      const m = /(?:^|[_.-])(2160|1440|1080|720|540|480|360|240)p?(?:$|[_.-])/i.exec(tag);
+      if (m) resolutionHint = m[1] === "2160" ? "4K" : `${m[1]}p`;
+    }
+    const assetId = json?.xpv_asset_id !== undefined && json?.xpv_asset_id !== null ? String(json.xpv_asset_id) : "";
+    return { isAudio, resolutionHint, assetId };
+  } catch {
+    return empty;
+  }
+}
+
 export function normalizeMediaUrl(url) {
   try {
     const u = new URL(url);
     u.hash = "";
     // Remove transient byte-range or cache-busting params, preserve auth/expiry/signature params
-    for (const key of ["_", "cb", "cachebust", "rnd"]) {
+    for (const key of ["_", "cb", "cachebust", "rnd", "bytestart", "byteend"]) {
       u.searchParams.delete(key);
     }
     return u.href;
@@ -97,6 +135,9 @@ export function classifyRequest({
   blacklistDomains = [],
   minMediaSizeBytes = 65536,
 } = {}) {
+  const { cleanUrl, wasByteSliced } = stripByteSliceParams(url);
+  const efgHint = decodeMetaEfgHint(url);
+
   const result = {
     kind: "ignore",
     container: "",
@@ -105,6 +146,10 @@ export function classifyRequest({
     isNoise: false,
     canonicalKey: normalizeMediaUrl(url),
     filenameHint: "",
+    cleanUrl,
+    wasByteSliced,
+    resolutionHint: efgHint.resolutionHint || "",
+    assetId: efgHint.assetId || "",
   };
 
   if (!url || !/^https?:/i.test(url)) {
@@ -127,7 +172,14 @@ export function classifyRequest({
   }
 
   const lowerUrl = url.toLowerCase();
-  const mime = String(mimeType || "").split(";")[0].trim().toLowerCase();
+  let mime = String(mimeType || "").split(";")[0].trim().toLowerCase();
+  if (!mime) {
+    if (/mime_type=audio_mp4/i.test(lowerUrl)) mime = "audio/mp4";
+    else if (/mime_type=audio_mpeg/i.test(lowerUrl)) mime = "audio/mpeg";
+    else if (/mime_type=video_mp4/i.test(lowerUrl) || /\/video\/tos\//i.test(lowerUrl) || /dms\.licdn\.com\/playlist\/vid\//i.test(lowerUrl)) {
+      mime = "video/mp4";
+    }
+  }
   let ext = extractExtension(url);
   const cdName = parseContentDispositionFilename(contentDisposition);
   if (cdName) {
@@ -150,7 +202,9 @@ export function classifyRequest({
     mime === "application/vnd.apple.mpegurl" ||
     mime === "application/x-mpegurl" ||
     mime === "audio/mpegurl" ||
-    mime === "audio/x-mpegurl"
+    mime === "audio/x-mpegurl" ||
+    /\(format=m3u8[^)]*\)/i.test(lowerUrl) ||
+    /[?&](format|type|output)=(m3u8|hls)(&|$)/i.test(lowerUrl)
   ) {
     result.kind = /master|index|manifest|playlist/.test(lowerUrl) ? "hls-master" : "hls-media";
     result.container = "hls";
@@ -159,7 +213,12 @@ export function classifyRequest({
   }
 
   // Manifests: DASH (.mpd)
-  if (ext === "mpd" || mime === "application/dash+xml") {
+  if (
+    ext === "mpd" ||
+    mime === "application/dash+xml" ||
+    /\(format=mpd[^)]*\)/i.test(lowerUrl) ||
+    /[?&](format|type|output)=(mpd|dash)(&|$)/i.test(lowerUrl)
+  ) {
     result.kind = "dash-mpd";
     result.container = "dash";
     result.ext = "mpd";
@@ -197,14 +256,20 @@ export function classifyRequest({
 
   // Video
   if (mime.startsWith("video/") || VIDEO_EXTENSIONS.has(ext)) {
-    const resolvedExt = ext || mimeToExt(mime) || "mp4";
-    if (looksLikeSegment && contentLength > 0 && contentLength < 8 * 1024 * 1024) {
+    if (efgHint.isAudio) {
+      result.kind = "audio";
+      result.container = "m4a";
+      result.ext = "m4a";
+      return result;
+    }
+    const resolvedExt = (VIDEO_EXTENSIONS.has(ext) ? ext : mimeToExt(mime)) || "mp4";
+    if (!wasByteSliced && looksLikeSegment && contentLength > 0 && contentLength < 8 * 1024 * 1024) {
       result.kind = "segment";
       result.container = resolvedExt;
       result.isSegment = true;
       return result;
     }
-    if (contentLength > 0 && contentLength < minMediaSizeBytes) {
+    if (!wasByteSliced && contentLength > 0 && contentLength < minMediaSizeBytes) {
       result.isNoise = true;
       return result;
     }
@@ -216,14 +281,14 @@ export function classifyRequest({
 
   // Audio
   if (mime.startsWith("audio/") || AUDIO_EXTENSIONS.has(ext)) {
-    const resolvedExt = ext || mimeToExt(mime) || "m4a";
-    if (looksLikeSegment && contentLength > 0 && contentLength < 4 * 1024 * 1024) {
+    const resolvedExt = (AUDIO_EXTENSIONS.has(ext) ? ext : mimeToExt(mime)) || "m4a";
+    if (!wasByteSliced && looksLikeSegment && contentLength > 0 && contentLength < 4 * 1024 * 1024) {
       result.kind = "segment";
       result.container = resolvedExt;
       result.isSegment = true;
       return result;
     }
-    if (contentLength > 0 && contentLength < Math.min(minMediaSizeBytes, 32768)) {
+    if (!wasByteSliced && contentLength > 0 && contentLength < Math.min(minMediaSizeBytes, 32768)) {
       result.isNoise = true;
       return result;
     }
@@ -492,6 +557,37 @@ export function detectAudioVideoSiblings(items) {
     if (sameDirAudios.length) {
       pairings.set(vid.id, sameDirAudios[0]);
       continue;
+    }
+
+    // 1.5. Meta xpv_asset_id match OR same fbcdn.net/cdninstagram.com host within 12s on same tab
+    if (vid.assetId) {
+      const assetMatch = audios.find((a) => a.id !== vid.id && a.assetId && a.assetId === vid.assetId);
+      if (assetMatch) {
+        pairings.set(vid.id, assetMatch);
+        continue;
+      }
+    }
+    try {
+      const vHost = new URL(vid.url).hostname.toLowerCase();
+      if (vHost.endsWith("fbcdn.net") || vHost.endsWith("cdninstagram.com")) {
+        const metaMatch = audios.find((a) => {
+          if (a.id === vid.id || a.tabId !== vid.tabId) return false;
+          try {
+            const aHost = new URL(a.url).hostname.toLowerCase();
+            if (aHost !== vHost) return false;
+            const dt = Math.abs((a.createdAt || 0) - (vid.createdAt || 0));
+            return dt <= 12000;
+          } catch {
+            return false;
+          }
+        });
+        if (metaMatch) {
+          pairings.set(vid.id, metaMatch);
+          continue;
+        }
+      }
+    } catch {
+      // ignore
     }
 
     // 2. Fallback: same origin + same tab when video URL hints muted/video-only

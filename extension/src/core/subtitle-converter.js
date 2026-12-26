@@ -34,6 +34,42 @@ function formatMsToVtt(totalMs) {
   return formatMsToSrt(totalMs).replace(",", ".");
 }
 
+function formatMsToAss(totalMs) {
+  const clamped = Math.max(0, Math.round(totalMs));
+  const h = Math.floor(clamped / 3600000);
+  const m = Math.floor((clamped % 3600000) / 60000);
+  const s = Math.floor((clamped % 60000) / 1000);
+  const cs = Math.floor((clamped % 1000) / 10);
+  return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
+}
+
+function formatCuesAsAss(cues) {
+  const header = [
+    "[Script Info]",
+    "Title: StreamForge Export",
+    "ScriptType: v4.00+",
+    "WrapStyle: 0",
+    "PlayResX: 1920",
+    "PlayResY: 1080",
+    "",
+    "[V4+ Styles]",
+    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+    "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,40,1",
+    "",
+    "[Events]",
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+  ].join("\n");
+  const lines = cues.map((cue) => {
+    const start = formatMsToAss(cue.startMs ?? parseTimestampToMs(cue.start));
+    const end = formatMsToAss(cue.endMs ?? parseTimestampToMs(cue.end));
+    const body = decodeSubtitleEntities(cue.body.replace(/<[^>]+>/g, ""))
+      .replace(/\r?\n/g, "\\N")
+      .trim();
+    return `Dialogue: 0,${start},${end},Default,,0,0,0,,${body}`;
+  });
+  return `${header}\n${lines.join("\n")}${lines.length ? "\n" : ""}`;
+}
+
 function parseTimestampToMs(ts) {
   const clean = String(ts || "").trim().split(/\s+/)[0].replace(",", ".");
   if (!clean) return 0;
@@ -220,6 +256,7 @@ export function convertSubtitle(text, targetFormat = "srt") {
   const cues = parseAnyCues(text);
   const fmt = String(targetFormat || "srt").toLowerCase();
   if (fmt === "vtt") return formatCuesAsVtt(cues);
+  if (fmt === "ass" || fmt === "ssa") return formatCuesAsAss(cues);
   if (fmt === "txt" || fmt === "text") return extractSubtitlePlainText(text);
   return formatCuesAsSrt(cues);
 }

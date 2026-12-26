@@ -4,6 +4,55 @@ import { renderFilename } from "../core/filename-template.js";
 import { parseTimecodeToSeconds } from "../core/media-classifier.js";
 import { acquireBrowserDownloadHeaderRule, acquireHeaderRule, releaseHeaderRule } from "./dnr-headers.js";
 
+function pickLowestPreviewSource(item, effectiveUrl, subtitleOnly) {
+  if (subtitleOnly || !item || item.isAudioOnly || item.kind === "audio" || item.kind === "subtitle") {
+    return { previewUrl: "", previewKind: "" };
+  }
+  if (item.kind === "hls-master") {
+    const variants = (item.manifest?.variants || []).filter((v) => !v.isDrm && v.url);
+    if (variants.length) {
+      const low = [...variants].sort((a, b) => {
+        const aArea = (a.width || 0) * (a.height || 0);
+        const bArea = (b.width || 0) * (b.height || 0);
+        if (aArea && bArea && aArea !== bArea) return aArea - bArea;
+        return (a.bandwidth || 1e12) - (b.bandwidth || 1e12);
+      })[0];
+      return { previewUrl: low.url, previewKind: "hls-media" };
+    }
+    return { previewUrl: item.url || "", previewKind: "hls-master" };
+  }
+  if (item.kind === "dash-mpd") {
+    return { previewUrl: item.url || "", previewKind: "dash-mpd" };
+  }
+  if (item.kind === "hls-media" || /\.m3u8(\?|$)/i.test(effectiveUrl || "")) {
+    return { previewUrl: effectiveUrl || item.url || "", previewKind: "hls-media" };
+  }
+  return { previewUrl: effectiveUrl || item.url || "", previewKind: "video" };
+}
+
+async function lookupChromeDownloadPath(downloadId) {
+  if (!downloadId || !chrome.downloads?.search) return "";
+  try {
+    const res = chrome.downloads.search({ id: downloadId });
+    if (res && typeof res.then === "function") {
+      const items = await res;
+      return items?.[0]?.filename || "";
+    }
+    return await new Promise((resolve) => {
+      try {
+        chrome.downloads.search({ id: downloadId }, (items) => {
+          if (chrome.runtime?.lastError) resolve("");
+          else resolve(items?.[0]?.filename || "");
+        });
+      } catch {
+        resolve("");
+      }
+    });
+  } catch {
+    return "";
+  }
+}
+
 /**
  * StreamForge v2.0 Download Manager:
  * - Concurrency-scheduled Queue (`maxParallelDownloads`) with auto-dequeue
@@ -43,27 +92,43 @@ export class DownloadManager {
           job.status = "completed";
           job.percent = 100;
           job.completedAt = Date.now();
-          this.store.addHistoryEntry({
-            title: job.title,
-            url: job.url,
-            pageUrl: job.pageUrl,
-            filename: job.filename,
-            chromeDownloadId: delta.id,
-            format: job.format,
-            resolution: job.resolution,
-            sizeBytes: job.totalBytes || job.downloadedBytes,
-            engine: job.engine,
-            poster: job.poster,
-            kind: job.kind,
-            headers: job.headers,
-          });
-          this._notify(
-            job.engine === "wasm" ? "Download complete (FFmpeg WASM)" : "Download complete",
-            job.filename
-          );
-          this.store.scheduleBroadcast();
-          this._refreshBadge();
-          this._pumpQueue();
+          if (job.chunkStates?.length) {
+            job.chunkStates = job.chunkStates.map(() => 2);
+          }
+          const finishComplete = (localPath = "") => {
+            if (localPath && !job.localPath) job.localPath = localPath;
+            this.store.addHistoryEntry({
+              title: job.title,
+              url: job.url,
+              pageUrl: job.pageUrl,
+              filename: job.filename,
+              localPath: job.localPath || "",
+              chromeDownloadId: delta.id,
+              format: job.format,
+              resolution: job.resolution,
+              sizeBytes: job.totalBytes || job.downloadedBytes,
+              engine: job.engine,
+              poster: job.poster,
+              kind: job.kind,
+              previewUrl: job.previewUrl || "",
+              previewKind: job.previewKind || "",
+              duration: Number(job.duration) || 0,
+              isAudioOnly: Boolean(job.isAudioOnly),
+              headers: job.headers,
+            });
+            this._notify(
+              job.engine === "wasm" ? "Download complete (FFmpeg WASM)" : "Download complete",
+              job.filename
+            );
+            this.store.scheduleBroadcast();
+            this._refreshBadge();
+            this._pumpQueue();
+          };
+          if (job.localPath) {
+            finishComplete(job.localPath);
+          } else {
+            lookupChromeDownloadPath(delta.id).then(finishComplete, () => finishComplete(""));
+          }
         }
         this.chromeIdToJob.delete(delta.id);
       } else if (delta.state?.current === "interrupted") {
@@ -87,7 +152,7 @@ export class DownloadManager {
     for (const url of urls) {
       if (!url) continue;
       try {
-        const host = new URL(url).hostname;
+        const host = new URL(url).host;
         if (seenHosts.has(host)) continue;
         seenHosts.add(host);
       } catch {
@@ -217,18 +282,37 @@ export class DownloadManager {
       throw new Error("Missing media URL");
     }
 
+    const resolvedVariant =
+      !subtitleOnly && item.kind === "hls-master" && item.manifest?.variants?.length
+        ? variant || item.manifest.variants[0] || null
+        : variant || null;
     const effectiveUrl =
-      subtitleOnly && subtitleTrack?.url ? subtitleTrack.url : variantUrl || variant?.url || item.url;
+      subtitleOnly && subtitleTrack?.url
+        ? subtitleTrack.url
+        : variantUrl || resolvedVariant?.url || item.url;
 
     if (isRestrictedPlatformUrl(effectiveUrl) || isRestrictedPlatformUrl(item.pageUrl)) {
       throw new Error(getRestrictionReason(effectiveUrl) || getRestrictionReason(item.pageUrl) || "Restricted URL.");
     }
-    if (!subtitleOnly && (item.isDrm || variant?.isDrm)) {
+    if (!subtitleOnly && (item.isDrm || resolvedVariant?.isDrm)) {
       const schemes = item.drmSchemes?.length ? ` (${item.drmSchemes.join(", ")})` : "";
       throw new Error(`DRM-protected stream${schemes} cannot be downloaded.`);
     }
 
-    const hwFmt = COMPANION_HW_FORMATS.find((f) => f.value === format);
+    const masterAudioTracks = !subtitleOnly && item.kind === "hls-master" ? item.manifest?.audioTracks || [] : [];
+    const resolvedAudio =
+      audioTrack ||
+      (masterAudioTracks.length
+        ? (resolvedVariant?.audioGroupId
+            ? masterAudioTracks.find((a) => a.groupId === resolvedVariant.audioGroupId)
+            : null) ||
+          masterAudioTracks.find((a) => a.isDefault) ||
+          masterAudioTracks[masterAudioTracks.length - 1] ||
+          masterAudioTracks[0]
+        : null);
+
+    const effectiveFormat = item.isAudioOnly && (!request.format || request.format === "mp4") ? "m4a" : format;
+    const hwFmt = COMPANION_HW_FORMATS.find((f) => f.value === effectiveFormat);
     const ext = subtitleOnly
       ? targetSubtitleFormat
         ? String(targetSubtitleFormat).toLowerCase()
@@ -237,7 +321,7 @@ export class DownloadManager {
           : "vtt"
       : hwFmt
         ? hwFmt.ext
-        : String(format || item.ext || "mp4").toLowerCase();
+        : String(effectiveFormat || item.ext || "mp4").toLowerCase();
 
     const resolution = variant?.resolution || item.resolution || "";
     const folder = subfolder || this.store.settings.saveFolderPrefix || "";
@@ -284,7 +368,7 @@ export class DownloadManager {
 
     if (hwFmt && !this.companion.available) {
       throw new Error(
-        `COMPANION_REQUIRED: GPU hardware encoding (${format.toUpperCase()}) requires the optional free local FFmpeg Companion.`
+        `COMPANION_REQUIRED: GPU hardware encoding (${effectiveFormat.toUpperCase()}) requires the optional free local FFmpeg Companion.`
       );
     }
 
@@ -316,6 +400,7 @@ export class DownloadManager {
             ? "turbo"
             : "chrome";
 
+    const { previewUrl, previewKind } = pickLowestPreviewSource(item, effectiveUrl, subtitleOnly);
     const job = {
       id: jobId,
       itemId: item.id,
@@ -327,6 +412,10 @@ export class DownloadManager {
       resolution,
       poster: item.poster || "",
       kind: subtitleOnly ? "subtitle" : isLive ? "live" : item.kind,
+      previewUrl,
+      previewKind,
+      duration: Number(item.duration) || 0,
+      isAudioOnly: Boolean(item.isAudioOnly),
       headers: item.headers || {},
       engine,
       status: isLive ? "recording" : "queued",
@@ -368,9 +457,9 @@ export class DownloadManager {
       if (useCompanion) {
         await this._runCompanionJob(job, {
           url: isDash ? item.url : effectiveUrl,
-          audioUrl: !isDash ? audioTrack?.url || "" : "",
+          audioUrl: !isDash ? resolvedAudio?.url || "" : "",
           subtitleUrl: subtitleTrack?.url || "",
-          format,
+          format: effectiveFormat,
           trimStart,
           trimEnd,
           preciseTrim,
@@ -387,41 +476,54 @@ export class DownloadManager {
           targetSubtitleFormat: ext,
           headers: item.headers || {},
           concurrency: this.store.settings.concurrency || 6,
+          hasPoster: Boolean(job.poster),
         });
       } else if (isLive && isHls) {
         await this._runOffscreenJob(job, {
           mode: "hls-live",
           url: effectiveUrl,
-          audioOnly: ext === "m4a",
+          audioOnly: ext === "m4a" || Boolean(item.isAudioOnly),
           useOpfs: this.store.settings.useOpfsStreaming !== false,
           headers: item.headers || {},
+          hasPoster: Boolean(job.poster),
         });
       } else if (isHls) {
         await this._runOffscreenJob(job, {
           mode: "hls-vod",
           url: effectiveUrl,
-          audioUrl: audioTrack?.url || "",
-          audioOnly: ext === "m4a" || (useWasm && ["mp3", "flac", "wav", "opus"].includes(ext)),
+          audioUrl: resolvedAudio?.url || "",
+          audioOnly: Boolean(item.isAudioOnly) || ext === "m4a" || (useWasm && ["mp3", "flac", "wav", "opus"].includes(ext)),
           trimStartSec,
           trimEndSec,
           useOpfs: this.store.settings.useOpfsStreaming !== false,
           headers: item.headers || {},
+          extraHeaderUrls: [resolvedVariant?.url, item.url, resolvedAudio?.url].filter(Boolean),
           concurrency: this.store.settings.concurrency || 6,
           wasmPostProcess,
+          hasPoster: Boolean(job.poster),
         });
       } else if (isDash) {
+        const dashV = variant || item.manifest?.videoVariants?.[0] || null;
+        const dashA = audioTrack || item.manifest?.audioTracks?.[0] || null;
         await this._runOffscreenJob(job, {
           mode: "dash-vod",
           mpdUrl: item.url,
-          videoVariant: variant || item.manifest?.videoVariants?.[0] || null,
-          audioTrack: audioTrack || item.manifest?.audioTracks?.[0] || null,
-          audioOnly: ext === "m4a" || (useWasm && ["mp3", "flac", "wav", "opus"].includes(ext)),
+          videoVariant: dashV,
+          audioTrack: dashA,
+          audioOnly: Boolean(item.isAudioOnly) || ext === "m4a" || (useWasm && ["mp3", "flac", "wav", "opus"].includes(ext)),
           trimStartSec,
           trimEndSec,
           useOpfs: this.store.settings.useOpfsStreaming !== false,
           headers: item.headers || {},
+          extraHeaderUrls: [
+            dashV?.initUrl,
+            dashV?.segments?.[0]?.url,
+            dashA?.initUrl,
+            dashA?.segments?.[0]?.url,
+          ].filter(Boolean),
           concurrency: this.store.settings.concurrency || 6,
           wasmPostProcess,
+          hasPoster: Boolean(job.poster),
         });
       } else if (useWasm) {
         await this._runOffscreenJob(job, {
@@ -431,6 +533,7 @@ export class DownloadManager {
           useOpfs: this.store.settings.useOpfsStreaming !== false,
           headers: item.headers || {},
           wasmPostProcess,
+          hasPoster: Boolean(job.poster),
         });
       } else if (useRangeTurbo) {
         await this._runOffscreenJob(job, {
@@ -439,6 +542,7 @@ export class DownloadManager {
           connections: Math.max(1, Math.min(8, this.store.settings.httpRangeConnections || 4)),
           useOpfs: this.store.settings.useOpfsStreaming !== false,
           headers: item.headers || {},
+          hasPoster: Boolean(job.poster),
         });
       } else {
         await this._runDirectChromeDownload(job);
@@ -483,6 +587,10 @@ export class DownloadManager {
       resolution: videoItem.resolution || "",
       poster: videoItem.poster || "",
       kind: "video",
+      previewUrl: videoItem.url || "",
+      previewKind: "video",
+      duration: Number(videoItem.duration) || 0,
+      isAudioOnly: false,
       headers: videoItem.headers || audioItem.headers || {},
       engine: useCompanion ? "companion" : "browser",
       status: "queued",
@@ -522,6 +630,7 @@ export class DownloadManager {
           normalizeAudio: Boolean(options.normalizeAudio),
           useOpfs: this.store.settings.useOpfsStreaming !== false,
           headers: job.headers,
+          hasPoster: Boolean(job.poster),
         });
       }
     });
@@ -565,7 +674,12 @@ export class DownloadManager {
       filename,
       format: "mp4",
       resolution: "MSE",
+      poster: "",
       kind: "video",
+      previewUrl: "",
+      previewKind: "",
+      duration: 0,
+      isAudioOnly: false,
       engine: "browser",
       status: "muxing",
       percent: 80,
@@ -578,17 +692,13 @@ export class DownloadManager {
       createdAt: Date.now(),
     };
     this.store.downloads.set(jobId, job);
-    this.retryRequests.set(jobId, { pairMerge: true, videoItem, audioItem, options });
-    if (this.retryRequests.size > 100) {
-      this.retryRequests.delete(this.retryRequests.keys().next().value);
-    }
     this.store.scheduleBroadcast();
     this._refreshBadge();
 
     await chrome.runtime.sendMessage({
       type: MSG.OFFSCREEN_START_JOB,
       jobId,
-      config: { mode: "mse-mux", videoChunksB64, audioChunksB64 },
+      config: { mode: "mse-mux", videoChunksB64, audioChunksB64, hasPoster: false },
     });
     return job;
   }
@@ -634,6 +744,9 @@ export class DownloadManager {
           job.downloadedBytes = res.sizeBytes || job.downloadedBytes;
           job.totalBytes = res.sizeBytes || job.totalBytes;
           job.completedAt = Date.now();
+          if (job.chunkStates?.length) {
+            job.chunkStates = job.chunkStates.map(() => 2);
+          }
           this.store.addHistoryEntry({
             title: job.title,
             url: job.url,
@@ -646,6 +759,10 @@ export class DownloadManager {
             engine: "companion",
             poster: job.poster,
             kind: job.kind,
+            previewUrl: job.previewUrl || "",
+            previewKind: job.previewKind || "",
+            duration: Number(job.duration) || 0,
+            isAudioOnly: Boolean(job.isAudioOnly),
             headers: job.headers,
           });
           this._notify("Download complete (FFmpeg)", job.filename);
@@ -667,7 +784,13 @@ export class DownloadManager {
 
   async _runOffscreenJob(job, jobConfig) {
     await this.ensureOffscreen();
-    const headerUrls = [jobConfig.url, jobConfig.audioUrl, jobConfig.videoUrl, jobConfig.mpdUrl].filter(Boolean);
+    const headerUrls = [
+      jobConfig.url,
+      jobConfig.audioUrl,
+      jobConfig.videoUrl,
+      jobConfig.mpdUrl,
+      ...(jobConfig.extraHeaderUrls || []),
+    ].filter(Boolean);
     await this._acquireHeaders(job.id, headerUrls, job.headers);
     job.status = jobConfig.mode === "hls-live" ? "recording" : "fetching";
     this.store.scheduleBroadcast();
@@ -716,6 +839,7 @@ export class DownloadManager {
 
     job.downloadedBytes = msg.sizeBytes || job.downloadedBytes;
     job.totalBytes = msg.sizeBytes || job.totalBytes;
+    if (msg.poster && !job.poster) job.poster = msg.poster;
     job.percent = 99;
     job.status = "saving";
     this.store.scheduleBroadcast();
@@ -791,9 +915,12 @@ export class DownloadManager {
     if (!job) return;
     this.pendingRunners.delete(jobId);
     job.status = "cancelled";
-    if (job.engine === "chrome" && job.chromeDownloadId) {
+    if (job.chromeDownloadId) {
       chrome.downloads.cancel(job.chromeDownloadId).catch(() => {});
-    } else if (job.engine === "companion") {
+      await this._releaseBlobForDownload(job.chromeDownloadId);
+      this.chromeIdToJob.delete(job.chromeDownloadId);
+    }
+    if (job.engine === "companion") {
       await this.companion.cancelDownload(jobId);
     } else if (job.engine === "browser" || job.engine === "turbo" || job.engine === "wasm") {
       chrome.runtime.sendMessage({ type: MSG.OFFSCREEN_CANCEL_JOB, jobId }).catch(() => {});

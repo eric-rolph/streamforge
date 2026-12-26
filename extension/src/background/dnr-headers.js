@@ -14,7 +14,7 @@ export async function acquireHeaderRule(targetUrl, headers = {}) {
 
   let hostFilter;
   try {
-    hostFilter = new URL(targetUrl).hostname;
+    hostFilter = new URL(targetUrl).host;
   } catch {
     return null;
   }
@@ -49,6 +49,7 @@ export async function acquireHeaderRule(targetUrl, headers = {}) {
 
   try {
     await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [ruleId],
       addRules: [rule],
     });
     activeRules.set(key, { ruleId, refs: 1 });
@@ -97,6 +98,7 @@ export async function acquireBrowserDownloadHeaderRule(exactUrl, headers = {}) {
 
   try {
     await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [ruleId],
       addRules: [rule],
     });
     activeRules.set(key, { ruleId, refs: 1 });

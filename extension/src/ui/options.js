@@ -59,6 +59,25 @@ function toast(text) {
   toastTimer = setTimeout(() => el.remove(), 2200);
 }
 
+function sanitizeImportedSettings(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  for (const [k, def] of Object.entries(DEFAULT_SETTINGS)) {
+    if (!(k in raw)) continue;
+    const val = raw[k];
+    if (Array.isArray(def)) {
+      if (Array.isArray(val)) out[k] = val.map((x) => String(x || "").trim()).filter(Boolean);
+    } else if (typeof def === "boolean") {
+      if (typeof val === "boolean") out[k] = val;
+    } else if (typeof def === "number") {
+      if (typeof val === "number" && Number.isFinite(val)) out[k] = val;
+    } else if (typeof def === "string") {
+      if (typeof val === "string") out[k] = val;
+    }
+  }
+  return out;
+}
+
 async function savePatch(patch) {
   settings = { ...settings, ...patch };
   applyTheme(settings.theme);
@@ -174,6 +193,20 @@ function render() {
           h("span", { text: "Show a discreet Save / Studio pill when hovering videos on web pages." }),
         ]),
         makeToggle(settings.floatingOverlay !== false, (v) => savePatch({ floatingOverlay: v }), "Floating video button"),
+      ]),
+      h("div", { class: "setting-row" }, [
+        h("div", { class: "setting-copy" }, [
+          h("strong", { text: "Autoplay video mini-thumbnails" }),
+          h("span", { text: "Stream muted low-bitrate previews inside thumbnails while the list is open (pauses off-screen to save CPU)." }),
+        ]),
+        makeToggle(settings.autoplayThumbnails !== false, (v) => savePatch({ autoplayThumbnails: v }), "Autoplay video mini-thumbnails"),
+      ]),
+      h("div", { class: "setting-row" }, [
+        h("div", { class: "setting-copy" }, [
+          h("strong", { text: "Follow page scroll in Side Panel" }),
+          h("span", { text: "Highlight and scroll to the video you are currently viewing as you browse feeds." }),
+        ]),
+        makeToggle(settings.followPageScroll !== false, (v) => savePatch({ followPageScroll: v }), "Follow page scroll"),
       ]),
       h("div", { class: "setting-row" }, [
         h("div", { class: "setting-copy" }, [
@@ -338,6 +371,25 @@ function render() {
           },
         }),
       ]),
+      h("div", { class: "setting-row-col" }, [
+        h("div", { class: "setting-copy" }, [
+          h("strong", { text: "Hidden hover-pill sites" }),
+          h("span", { text: "Sites where the floating Quick-Grab pill is hidden (media detection stays active)." }),
+        ]),
+        h("textarea", {
+          class: "textarea-input",
+          id: "sf-hidden-overlay-domains",
+          value: (settings.hiddenOverlayDomains || []).join("\n"),
+          placeholder: "example.com",
+          onChange: (e) => {
+            const list = e.target.value
+              .split(/\r?\n/)
+              .map((s) => s.trim().toLowerCase())
+              .filter(Boolean);
+            savePatch({ hiddenOverlayDomains: list });
+          },
+        }),
+      ]),
     ]),
 
     // Optional FFmpeg Native Companion
@@ -348,7 +400,7 @@ function render() {
           h("span", {
             text: companion.available
               ? `Connected — FFmpeg ${companion.ffmpegVersion || "detected"}${companion.hwEncoders?.length ? ` · GPU: ${companion.hwEncoders.join(", ")}` : ""}${companion.ytDlpAvailable ? ` · yt-dlp ${companion.ytDlpVersion}` : ""}.`
-              : "Not installed yet. Built-in pure-JS remuxing + bundled ffmpeg.wasm already handle MP4, M4A, MKV, MOV, WebM, GIF, MP3, FLAC, WAV, Opus, trimming, and loudnorm with zero install! Add the optional free native companion to unlock NVIDIA NVENC GPU encoding, files over 256 MB, and yt-dlp.",
+              : "Not installed yet. Built-in pure-JS remuxing + bundled ffmpeg.wasm already handle MP4, M4A, MKV, MOV, WebM, GIF, MP3, FLAC, WAV, Opus, trimming, and loudnorm with zero install! Add the optional free native companion to unlock NVIDIA NVENC GPU encoding and files over 256 MB.",
           }),
         ]),
         h(
@@ -421,7 +473,7 @@ function render() {
       h("div", { class: "diag-grid" }, [
         h("div", { class: "diag-cell" }, [
           h("div", { class: "k", text: "Version" }),
-          h("div", { class: "v", text: diagnostics?.version || "4.1.1" }),
+          h("div", { class: "v", text: diagnostics?.version || "4.6.0" }),
         ]),
         h("div", { class: "diag-cell" }, [
           h("div", { class: "k", text: "Tracked tabs" }),
@@ -463,8 +515,13 @@ function render() {
               if (!f) return;
               try {
                 const parsed = JSON.parse(await f.text());
-                settings = { ...DEFAULT_SETTINGS, ...parsed };
-                await savePatch(settings);
+                const clean = sanitizeImportedSettings(parsed);
+                if (!clean) {
+                  toast("Invalid settings JSON object");
+                  return;
+                }
+                settings = { ...DEFAULT_SETTINGS, ...settings, ...clean };
+                await savePatch(clean);
                 render();
               } catch {
                 toast("Invalid JSON file");

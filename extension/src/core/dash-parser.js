@@ -116,7 +116,8 @@ function buildSegmentsForRep({ rep, repBaseUrl, periodDuration, periodTpl, adapt
 
   if (tpl) {
     const timescale = parseInt(tpl.attrs.timescale || "1", 10) || 1;
-    const startNumber = parseInt(tpl.attrs.startNumber || "1", 10);
+    const rawStart = parseInt(tpl.attrs.startNumber ?? "1", 10);
+    const startNumber = Number.isFinite(rawStart) ? rawStart : 1;
     const presentationOffset = parseInt(tpl.attrs.presentationTimeOffset || "0", 10) || 0;
 
     if (tpl.attrs.initialization) {
@@ -244,16 +245,38 @@ export function parseDashManifest(xmlText, baseUrl = "") {
   const mpdBaseUrl = resolveBaseUrl(baseUrl, mpd);
 
   const periods = findChildren(mpd, "Period");
-  const videoVariants = [];
-  const audioTracks = [];
-  const subtitleTracks = [];
-  const allDrmSchemes = new Set();
-  let anyDrm = false;
+  const isMultiPeriod = periods.length > 1;
+  const AD_PERIOD_ID_RE =
+    /(^|[-_.:/])(ad|ads|preroll|pre-roll|midroll|mid-roll|postroll|post-roll|bumper|slate|promo|sponsor|commercial|dai|scte|break)([-_.:/\d]|$)/i;
 
-  for (const period of periods) {
-    const periodDuration = parseIsoDuration(period.attrs.duration || "") || mpdDuration;
+  const parsedPeriods = [];
+  for (let pIdx = 0; pIdx < periods.length; pIdx++) {
+    const period = periods[pIdx];
+    const periodId = String(period.attrs.id || "");
+    const hasStart = period.attrs.start !== undefined && period.attrs.start !== "";
+    const periodStart = hasStart ? parseIsoDuration(period.attrs.start) : null;
+    const nextPeriod = periods[pIdx + 1];
+    const nextStart =
+      nextPeriod && nextPeriod.attrs.start !== undefined && nextPeriod.attrs.start !== ""
+        ? parseIsoDuration(nextPeriod.attrs.start)
+        : null;
+
+    const explicitDur = parseIsoDuration(period.attrs.duration || "");
+    const inferredDur =
+      explicitDur ||
+      (isMultiPeriod && periodStart !== null && nextStart !== null && nextStart > periodStart
+        ? nextStart - periodStart
+        : 0);
+    const buildDur = inferredDur || (!isMultiPeriod ? mpdDuration : 0);
+
     const periodBaseUrl = resolveBaseUrl(mpdBaseUrl, period);
     const periodTpl = findChild(period, "SegmentTemplate");
+
+    const videoVariants = [];
+    const audioTracks = [];
+    const subtitleTracks = [];
+    const drmSchemes = new Set();
+    let isDrm = false;
 
     for (const adaptation of findChildren(period, "AdaptationSet")) {
       const adaptationBaseUrl = resolveBaseUrl(periodBaseUrl, adaptation);
@@ -284,13 +307,13 @@ export function parseDashManifest(xmlText, baseUrl = "") {
         }
 
         const drmInfo = extractDrmInfo([adaptation, rep]);
-        if (drmInfo.isDrm) anyDrm = true;
-        drmInfo.drmSchemes.forEach((s) => allDrmSchemes.add(s));
+        if (drmInfo.isDrm) isDrm = true;
+        drmInfo.drmSchemes.forEach((s) => drmSchemes.add(s));
 
         const segInfo = buildSegmentsForRep({
           rep,
           repBaseUrl,
-          periodDuration,
+          periodDuration: buildDur,
           periodTpl,
           adaptationTpl,
         });
@@ -346,22 +369,138 @@ export function parseDashManifest(xmlText, baseUrl = "") {
         }
       }
     }
+
+    const firstRep = videoVariants[0] || audioTracks[0];
+    const segSumDur = firstRep?.segments?.reduce((acc, s) => acc + (Number(s.duration) || 0), 0) || 0;
+    const duration = inferredDur || segSumDur || (!isMultiPeriod ? mpdDuration : 0);
+
+    let isAdPeriod = false;
+    if (isMultiPeriod) {
+      if (AD_PERIOD_ID_RE.test(periodId)) {
+        isAdPeriod = true;
+      } else if (
+        findChildren(period, "EventStream").some((es) =>
+          String(es.attrs.schemeIdUri || "").toLowerCase().includes("scte35")
+        )
+      ) {
+        isAdPeriod = true;
+      } else if (
+        findChildren(period, "AssetIdentifier").some((ai) => {
+          const uri = String(ai.attrs.schemeIdUri || "").toLowerCase();
+          const val = String(ai.attrs.value || "").toLowerCase();
+          return uri.includes("scte") || /\b(ad|scte)\b/i.test(uri) || /\b(ad|scte)\b/i.test(val);
+        })
+      ) {
+        isAdPeriod = true;
+      }
+    }
+
+    videoVariants.sort((a, b) => {
+      if (b.height !== a.height) return b.height - a.height;
+      return b.bandwidth - a.bandwidth;
+    });
+    audioTracks.sort((a, b) => b.bandwidth - a.bandwidth);
+
+    parsedPeriods.push({
+      id: periodId,
+      start: periodStart,
+      duration,
+      isAdPeriod,
+      videoVariants,
+      audioTracks,
+      subtitleTracks,
+      isDrm,
+      drmSchemes: [...drmSchemes],
+    });
   }
 
-  videoVariants.sort((a, b) => {
-    if (b.height !== a.height) return b.height - a.height;
-    return b.bandwidth - a.bandwidth;
+  if (!isMultiPeriod) {
+    const single = parsedPeriods[0] || {
+      videoVariants: [],
+      audioTracks: [],
+      subtitleTracks: [],
+      isDrm: false,
+      drmSchemes: [],
+    };
+    return {
+      baseUrl,
+      isLive,
+      duration: mpdDuration,
+      isDrm: single.isDrm,
+      drmSchemes: single.drmSchemes,
+      videoVariants: single.videoVariants,
+      audioTracks: single.audioTracks,
+      subtitleTracks: single.subtitleTracks,
+    };
+  }
+
+  const playable = parsedPeriods.filter((p) => p.videoVariants.length > 0 || p.audioTracks.length > 0);
+  const nonAdPlayable = playable.filter((p) => !p.isAdPeriod);
+  const candidates = nonAdPlayable.length ? nonAdPlayable : playable;
+  const skippedAdPeriods = nonAdPlayable.length ? playable.length - nonAdPlayable.length : 0;
+
+  const maxDur = candidates.reduce((m, p) => Math.max(m, p.duration || 0), 0);
+  const hasShortBumper =
+    maxDur >= 30 && candidates.some((p) => p.duration > 0 && p.duration < 45 && p.duration < maxDur * 0.4);
+
+  if (skippedAdPeriods === 0 && !hasShortBumper && candidates.length > 1) {
+    const mergedVideo = candidates.flatMap((p) => p.videoVariants);
+    const mergedAudio = candidates.flatMap((p) => p.audioTracks);
+    const mergedSubs = candidates.flatMap((p) => p.subtitleTracks);
+    const mergedSchemes = [...new Set(candidates.flatMap((p) => p.drmSchemes))];
+    const anyDrm = candidates.some((p) => p.isDrm);
+    mergedVideo.sort((a, b) => {
+      if (b.height !== a.height) return b.height - a.height;
+      return b.bandwidth - a.bandwidth;
+    });
+    mergedAudio.sort((a, b) => b.bandwidth - a.bandwidth);
+    return {
+      baseUrl,
+      isLive,
+      duration: mpdDuration || candidates.reduce((a, p) => a + (p.duration || 0), 0),
+      isDrm: anyDrm,
+      drmSchemes: mergedSchemes,
+      videoVariants: mergedVideo,
+      audioTracks: mergedAudio,
+      subtitleTracks: mergedSubs,
+      periodsCount: periods.length,
+      skippedAdPeriods: 0,
+      isAudioOnly: mergedVideo.length === 0 && mergedAudio.length > 0,
+    };
+  }
+
+  candidates.sort((a, b) => {
+    const aHasVid = a.videoVariants.length > 0 ? 1 : 0;
+    const bHasVid = b.videoVariants.length > 0 ? 1 : 0;
+    if (bHasVid !== aHasVid) return bHasVid - aHasVid;
+    if (b.duration !== a.duration) return b.duration - a.duration;
+    const aMaxH = a.videoVariants[0]?.height || 0;
+    const bMaxH = b.videoVariants[0]?.height || 0;
+    return bMaxH - aMaxH;
   });
-  audioTracks.sort((a, b) => b.bandwidth - a.bandwidth);
+
+  const selected = candidates[0] || {
+    id: "",
+    duration: mpdDuration,
+    videoVariants: [],
+    audioTracks: [],
+    subtitleTracks: [],
+    isDrm: false,
+    drmSchemes: [],
+  };
 
   return {
     baseUrl,
     isLive,
-    duration: mpdDuration,
-    isDrm: anyDrm,
-    drmSchemes: [...allDrmSchemes],
-    videoVariants,
-    audioTracks,
-    subtitleTracks,
+    duration: selected.duration || mpdDuration,
+    isDrm: selected.isDrm,
+    drmSchemes: selected.drmSchemes,
+    videoVariants: selected.videoVariants,
+    audioTracks: selected.audioTracks,
+    subtitleTracks: selected.subtitleTracks,
+    periodsCount: periods.length,
+    selectedPeriodId: selected.id,
+    skippedAdPeriods,
+    isAudioOnly: selected.videoVariants.length === 0 && selected.audioTracks.length > 0,
   };
 }

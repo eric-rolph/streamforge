@@ -9,13 +9,16 @@ import { renderFilename, sanitizeSegment } from "../extension/src/core/filename-
 import { parseHlsManifest } from "../extension/src/core/hls-parser.js";
 import {
   classifyRequest,
+  decodeMetaEfgHint,
   detectAudioVideoSiblings,
   formatBytes,
   formatDuration,
+  normalizeMediaUrl,
   parseCodecString,
   parsePastedInput,
   parseTimecodeToSeconds,
   resolutionLabel,
+  stripByteSliceParams,
 } from "../extension/src/core/media-classifier.js";
 import { trimSegmentList } from "../extension/src/core/fmp4-muxer.js";
 import {
@@ -337,5 +340,179 @@ describe("filename-template & cli-exporter", () => {
     assert.equal(isRestrictedPlatformUrl("https://vimeo.com/12345"), false);
     assert.equal(isRestrictedPlatformUrl("https://cdn.example.org/video.mp4"), false);
     assert.equal(isRestrictedPlatformUrl("http://127.0.0.1:8080/index.m3u8"), false);
+  });
+
+  it("handles Meta bytestart/byteend stripping, efg hints, and xpv_asset_id A+V pairing", () => {
+    const vEfg = Buffer.from(JSON.stringify({ vencode_tag: "dash_vp9-basic-gen2_1080p", xpv_asset_id: 778899 })).toString("base64url");
+    const aEfg = Buffer.from(JSON.stringify({ vencode_tag: "dash_ln_heaac_vbr3_audio", xpv_asset_id: 778899 })).toString("base64url");
+
+    const vChunk = `https://video.cdninstagram.com/v/t50/clip.mp4?efg=${vEfg}&bytestart=0&byteend=1840`;
+    const vChunk2 = `https://video.cdninstagram.com/v/t50/clip.mp4?efg=${vEfg}&bytestart=1841&byteend=64000`;
+    const aChunk = `https://video.cdninstagram.com/v/t50/aud.mp4?efg=${aEfg}&bytestart=0&byteend=1200`;
+
+    assert.equal(normalizeMediaUrl(vChunk), normalizeMediaUrl(vChunk2));
+    assert.equal(stripByteSliceParams(vChunk).wasByteSliced, true);
+    assert.equal(stripByteSliceParams(vChunk).cleanUrl.includes("bytestart"), false);
+
+    const vCls = classifyRequest({ url: vChunk, mimeType: "video/mp4", contentLength: 1841 });
+    assert.equal(vCls.isNoise, false);
+    assert.equal(vCls.isSegment, false);
+    assert.equal(vCls.kind, "video");
+    assert.equal(vCls.resolutionHint, "1080p");
+    assert.equal(vCls.assetId, "778899");
+
+    const aCls = classifyRequest({ url: aChunk, mimeType: "video/mp4", contentLength: 1201 });
+    assert.equal(aCls.isNoise, false);
+    assert.equal(aCls.kind, "audio");
+    assert.equal(aCls.ext, "m4a");
+    assert.equal(aCls.assetId, "778899");
+
+    assert.equal(decodeMetaEfgHint(aChunk).isAudio, true);
+
+    const pairs = detectAudioVideoSiblings([
+      { id: "mv1", tabId: 1, kind: "video", url: vCls.cleanUrl, assetId: vCls.assetId, createdAt: 1000 },
+      { id: "ma1", tabId: 1, kind: "audio", url: aCls.cleanUrl, assetId: aCls.assetId, createdAt: 1200 },
+    ]);
+    assert.equal(pairs.get("mv1")?.id, "ma1");
+  });
+
+  it("classifies extensionless TikTok and LinkedIn video/mp4 URLs", () => {
+    const ttUrl = "https://v16-webapp.tiktokcdn.com/video/tos/alisg/tos-alisg-pve-0037c001/abc/?mime_type=video_mp4&vr=0";
+    const cls = classifyRequest({ url: ttUrl });
+    assert.equal(cls.kind, "video");
+    assert.equal(cls.ext, "mp4");
+    assert.equal(cls.isNoise, false);
+
+    const liUrl = "https://dms.licdn.com/playlist/vid/v2/D4E05AQF123/mp4-720p-30fp-crf28/0/1700000000?e=1700";
+    const liCls = classifyRequest({ url: liUrl });
+    assert.equal(liCls.kind, "video");
+    assert.equal(liCls.ext, "mp4");
+  });
+
+  it("handles multi-period SSAI DASH MPDs selecting the main content period", () => {
+    const mpd = `<?xml version="1.0"?>
+<MPD type="static" mediaPresentationDuration="PT205S">
+  <Period id="ad-preroll" start="PT0S" duration="PT15S">
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <Representation id="ad_v" bandwidth="500000" width="320" height="180" codecs="avc1.4d4015">
+        <SegmentTemplate timescale="1000" initialization="ad_init.mp4" media="ad_$Number$.m4s" startNumber="1">
+          <SegmentTimeline><S t="0" d="5000" r="2" /></SegmentTimeline>
+        </SegmentTemplate>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+  <Period id="main-news" start="PT15S" duration="PT180S">
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <Representation id="main_v" bandwidth="2500000" width="1280" height="720" codecs="avc1.64001f">
+        <SegmentTemplate timescale="1000" initialization="main_init.mp4" media="main_$Number$.m4s" startNumber="0">
+          <SegmentTimeline><S t="0" d="60000" r="2" /></SegmentTimeline>
+        </SegmentTemplate>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet contentType="audio" mimeType="audio/mp4" lang="en">
+      <Representation id="main_a" bandwidth="128000" codecs="mp4a.40.2">
+        <SegmentTemplate timescale="1000" initialization="main_ainit.mp4" media="main_a_$Number$.m4s" startNumber="0">
+          <SegmentTimeline><S t="0" d="60000" r="2" /></SegmentTimeline>
+        </SegmentTemplate>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+  <Period id="ad-postroll" start="PT195S" duration="PT10S">
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <Representation id="post_v" bandwidth="500000" width="320" height="180" codecs="avc1.4d4015">
+        <SegmentTemplate timescale="1000" initialization="post_init.mp4" media="post_$Number$.m4s" startNumber="1">
+          <SegmentTimeline><S t="0" d="5000" r="1" /></SegmentTimeline>
+        </SegmentTemplate>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+    const parsed = parseDashManifest(mpd, "https://news.example.org/dash/story.mpd");
+    assert.equal(parsed.periodsCount, 3);
+    assert.equal(parsed.selectedPeriodId, "main-news");
+    assert.equal(parsed.skippedAdPeriods, 2);
+    assert.equal(parsed.duration, 180);
+    assert.equal(parsed.videoVariants.length, 1);
+    assert.equal(parsed.videoVariants[0].id, "main_v");
+    assert.equal(parsed.videoVariants[0].segments[0].sequence, 0);
+    assert.equal(parsed.audioTracks.length, 1);
+    assert.equal(parsed.isAudioOnly, false);
+  });
+
+  it("tags HLS SCTE-35 / CUE-OUT ad breaks and detects audio-only playlists", () => {
+    const adHls = `#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-CUE-OUT:DURATION=10.0
+#EXTINF:5.0,
+ad_0.ts
+#EXTINF:5.0,
+ad_1.ts
+#EXT-X-CUE-IN
+#EXTINF:6.0,
+main_0.ts
+#EXTINF:6.0,
+main_1.ts
+#EXT-X-ENDLIST`;
+    const parsed = parseHlsManifest(adHls, "https://news.example.org/hls/index.m3u8");
+    assert.equal(parsed.hasAdBreaks, true);
+    assert.equal(parsed.segments[0].isAd, true);
+    assert.equal(parsed.segments[1].isAd, true);
+    assert.equal(parsed.segments[2].isAd, false);
+    assert.equal(parsed.segments[3].isAd, false);
+    assert.equal(parsed.isAudioOnly, false);
+
+    const audHls = `#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXTINF:6.0,
+pod_0.aac
+#EXTINF:6.0,
+pod_1.aac
+#EXT-X-ENDLIST`;
+    const audParsed = parseHlsManifest(audHls, "https://npr.example.org/pod/index.m3u8");
+    assert.equal(audParsed.isAudioOnly, true);
+
+    const audMaster = `#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS="mp4a.40.2"
+audio.m3u8`;
+    assert.equal(parseHlsManifest(audMaster, "https://npr.example.org/pod/master.m3u8").isAudioOnly, true);
+  });
+
+  it("classifies Wistia .bin, Azure manifests, query-param manifests, and filters news ad networks without blocking editorial CDNs", () => {
+    const wistia = classifyRequest({
+      url: "https://embed-ssl.wistia.com/deliveries/abcdef123456.bin",
+      mimeType: "video/mp4",
+      contentLength: 2_500_000,
+    });
+    assert.equal(wistia.kind, "video");
+    assert.equal(wistia.ext, "mp4");
+
+    const wistiaAud = classifyRequest({
+      url: "https://embed-ssl.wistia.com/deliveries/audio123.bin",
+      mimeType: "audio/mpeg",
+      contentLength: 500_000,
+    });
+    assert.equal(wistiaAud.kind, "audio");
+    assert.equal(wistiaAud.ext, "mp3");
+
+    const azureHls = classifyRequest({
+      url: "https://media.example.org/video.ism/Manifest(format=m3u8-aapl-v3)",
+    });
+    assert.equal(azureHls.kind, "hls-master");
+    assert.equal(azureHls.ext, "m3u8");
+
+    const azureDash = classifyRequest({
+      url: "https://media.example.org/video.ism/Manifest(format=mpd-time-csf)",
+    });
+    assert.equal(azureDash.kind, "dash-mpd");
+    assert.equal(azureDash.ext, "mpd");
+
+    assert.equal(classifyRequest({ url: "https://cdn.example.org/live/stream?format=hls" }).container, "hls");
+
+    for (const adHost of ["fwmrm.net", "2mdn.net", "innovid.com", "teads.tv"]) {
+      assert.equal(classifyRequest({ url: `https://pub.${adHost}/vast/preroll.mp4` }).isNoise, true, adHost);
+    }
+    for (const edHost of ["players.brightcove.net", "skyfire.vimeocdn.com", "cdn.jwplayer.com"]) {
+      assert.equal(classifyRequest({ url: `https://${edHost}/clip/master.m3u8` }).isNoise, false, edHost);
+    }
   });
 });

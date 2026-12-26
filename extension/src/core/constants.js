@@ -1,5 +1,5 @@
 export const APP_NAME = "StreamForge";
-export const APP_VERSION = "4.6.0";
+export const APP_VERSION = "4.6.1";
 export const COMPANION_HOST_NAME = "com.streamforge.companion";
 
 export const DEFAULT_SETTINGS = {
@@ -163,7 +163,7 @@ export const MSG = {
 };
 
 export const COMPANION_FORMATS = [
-  { value: "mp4", label: "MP4 (remux)", kind: "video", ext: "mp4" },
+  { value: "mp4", label: "MP4 (original)", kind: "video", ext: "mp4" },
   { value: "mkv", label: "MKV", kind: "video", ext: "mkv" },
   { value: "mov", label: "MOV", kind: "video", ext: "mov" },
   { value: "webm", label: "WebM (VP9)", kind: "video", ext: "webm" },
@@ -176,7 +176,7 @@ export const COMPANION_FORMATS = [
 ];
 
 export const BROWSER_FORMATS = [
-  { value: "mp4", label: "MP4 (lossless)", kind: "video", ext: "mp4" },
+  { value: "mp4", label: "MP4 (original)", kind: "video", ext: "mp4" },
   { value: "m4a", label: "Audio M4A", kind: "audio", ext: "m4a" },
 ];
 

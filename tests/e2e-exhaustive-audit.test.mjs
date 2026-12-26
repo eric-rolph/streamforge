@@ -452,7 +452,7 @@ try {
   }
 
   const diag = await ev(optCdp, `new Promise(r => chrome.runtime.sendMessage({ type: "sf:get-diagnostics" }, r))`);
-  assert.equal(diag?.diagnostics?.version, "4.6.0");
+  assert.equal(diag?.diagnostics?.version, "4.6.1");
   assert.equal(diag?.diagnostics?.activeDnrRules, 0, `DNR leak: ${diag?.diagnostics?.activeDnrRules}`);
   assert.equal(consoleErrors.length, 0, `Extension errors:\n${consoleErrors.join("\n")}`);
   console.log("[7/7] PASS: Options hiddenOverlayDomains UI, clean companion copy, v4.6.0, DNR=0, 0 errors.");

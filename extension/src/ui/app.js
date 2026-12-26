@@ -392,16 +392,16 @@ function renderTopbar() {
       class: `engine-pill ${isTurbo ? "is-turbo" : "is-browser"}`,
       style: isTurbo ? "" : "cursor:pointer;border:none;",
       title: isTurbo
-        ? `Local FFmpeg companion connected (${comp.ffmpegVersion || "ready"})`
-        : "Pure-JS remuxer + bundled ffmpeg.wasm ready (zero install). Click for optional native companion setup.",
+        ? `Desktop FFmpeg companion connected (${comp.ffmpegVersion || "ready"})`
+        : "Processed locally in Chrome. Click for optional desktop FFmpeg setup.",
       onClick: isTurbo
         ? undefined
         : () => {
-            ui.companionModalReason = "Upgrade to the optional free local FFmpeg Companion for NVIDIA NVENC GPU encoding and files over 256 MB.";
+            ui.companionModalReason = "Install the desktop companion if you want GPU encoding (NVENC/QSV/AMF) or to convert files larger than 256 MB.";
             render();
           },
     },
-    [h("span", { class: "dot" }), isTurbo ? "FFmpeg Turbo" : "In-Browser + WASM"]
+    [h("span", { class: "dot" }), isTurbo ? "Desktop FFmpeg" : "Built-in"]
   );
 
   const actions = [
@@ -611,19 +611,19 @@ function renderFilterBar() {
         "button",
         {
           class: `btn-ghost ${mse.armed ? "is-recording" : ""}`,
-          title: "Opt-in non-DRM MSE buffer capture",
+          title: "Capture playing video stream buffer (non-DRM only). Click once to arm, play video, click again to save.",
           onClick: async () => {
             if (mse.armed) {
               await sendMsg(MSG.SAVE_MSE_CAPTURE);
-              showToast("Muxing captured MSE buffers");
+              showToast("Saving captured video buffer");
             } else {
               const res = await sendMsg(MSG.TOGGLE_MSE_CAPTURE, { action: "enable" });
-              showToast(res.ok ? "MSE capture armed — play video" : "Open a video tab first");
+              showToast(res.ok ? "Buffer capture on. Play the video, then click Save." : "Open a video tab first");
             }
             await refreshState();
           },
         },
-        [icon("cpu", 12), mse.armed ? `Save ${formatBytes((mse.videoBytes || 0) + (mse.audioBytes || 0)) || "MSE"}` : "MSE"]
+        [icon("cpu", 12), mse.armed ? `Save ${formatBytes((mse.videoBytes || 0) + (mse.audioBytes || 0)) || "buffer"}` : "Buffer"]
       ),
       !isPopup
         ? h(
@@ -631,7 +631,7 @@ function renderFilterBar() {
             {
               class: `btn-ghost ${ui.state.settings?.followPageScroll !== false ? "is-active" : ""}`,
               id: "sf-follow-toggle",
-              title: "Auto-follow the video currently visible on the page",
+              title: "Scroll the list to match the video you are viewing.",
               onClick: async () => {
                 const next = ui.state.settings?.followPageScroll === false;
                 ui.state.settings = { ...ui.state.settings, followPageScroll: next };
@@ -647,7 +647,7 @@ function renderFilterBar() {
         "button",
         {
           class: `btn-ghost ${ui.pageRecording ? "is-recording" : ""}`,
-          title: "Fallback: record the active HTML5 <video> element directly",
+          title: "Record the playing video on this page as WebM.",
           onClick: async () => {
             const res = await sendMsg(MSG.TOGGLE_PAGE_RECORDER);
             if (res.error) {
@@ -948,7 +948,7 @@ function renderMediaStrip(item) {
           "button",
           {
             class: `btn-icon-sq ${isTrimOpen ? "is-active" : ""}`,
-            title: compAvailable ? "Trim clip (frame/remux)" : "Trim clip (in-browser / FFmpeg WASM)",
+            title: "Trim clip",
             "aria-label": "Trim clip",
             onClick: () => {
               if (ui.trimOpenIds.has(item.id)) ui.trimOpenIds.delete(item.id);
@@ -1032,7 +1032,7 @@ function renderMediaStrip(item) {
   const trimRow =
     isTrimOpen && canTrim
       ? h("div", { class: "trim-row" }, [
-          h("span", { text: compAvailable ? "Clip:" : "Segment clip:" }),
+          h("span", { text: "Clip:" }),
           h("input", {
             type: "text",
             class: "trim-input",
@@ -1437,7 +1437,7 @@ function renderMediaView() {
         h("p", { class: "empty-title", text: "Reload this tab once to detect videos" }),
         h("p", {
           class: "empty-desc",
-          text: "This tab was already open before StreamForge loaded or reloaded. One quick reload attaches detection for looping and streaming videos (X, Instagram, TikTok, Reddit, and more).",
+          text: "This tab was open before StreamForge started. Reload it once to detect videos on this page.",
         }),
         h("div", { class: "inspector-actions", style: "justify-content:center;" }, [
           h(
@@ -1472,7 +1472,7 @@ function renderMediaView() {
       h("p", { class: "empty-title", text: "No media detected yet" }),
       h("p", {
         class: "empty-desc",
-        text: "Start playing a video or audio stream on this tab. StreamForge detects MP4, HLS, DASH, live streams, and subtitles automatically.",
+        text: "Play a video or audio clip on this tab to detect it here.",
       }),
       h(
         "button",
@@ -1534,9 +1534,9 @@ function renderQueueView() {
       : isDone
         ? `Saved · ${formatBytes(job.totalBytes || job.downloadedBytes)}`
         : job.status === "transcoding"
-          ? "Converting (FFmpeg WASM)..."
+          ? "Converting..."
           : job.status === "muxing"
-            ? "Remuxing to MP4..."
+            ? "Building MP4..."
             : job.status === "saving"
               ? "Saving to disk..."
               : job.status === "cancelled"
@@ -1544,7 +1544,7 @@ function renderQueueView() {
                 : `${job.percent || 0}%${job.segmentsTotal ? ` (${job.segmentsDone}/${job.segmentsTotal})` : ""}`;
 
     const statRight = isLive || isDone || isErr
-      ? job.engine === "companion" ? "FFmpeg" : job.engine === "wasm" ? "WASM" : "Browser"
+      ? job.engine === "companion" ? "Desktop" : "Local"
       : [job.speedBps > 0 ? `${formatBytes(job.speedBps)}/s` : "", formatEta(job.etaSeconds)].filter(Boolean).join(" · ");
 
     const actions = [];
@@ -1633,8 +1633,8 @@ function renderQueueView() {
           h("div", { class: "job-head" }, [
             h("span", { class: "job-title", text: job.filename || job.title }),
             h("span", {
-              class: `badge ${job.engine === "turbo" ? "is-turbo" : ""}`,
-              text: job.engine === "turbo" ? "RANGE" : (job.format || "MP4").toUpperCase(),
+              class: "badge",
+              text: (job.format || "MP4").toUpperCase(),
             }),
           ]),
           job.resolution ? h("div", { class: "badge-row" }, [h("span", { class: "badge is-res", text: job.resolution })]) : null,
@@ -2024,11 +2024,11 @@ function renderCompanionModal() {
   return h("div", { class: "sf-modal-backdrop", onClick: (e) => { if (e.target === e.currentTarget) { ui.companionModalReason = ""; render(); } } }, [
     h("div", { class: "sf-modal", role: "dialog", "aria-modal": "true" }, [
       h("div", { class: "sf-modal-head" }, [
-        h("h3", { text: "Optional FFmpeg Companion" }),
+        h("h3", { text: "Desktop FFmpeg companion (optional)" }),
         h("button", { class: "btn-icon-sq", "aria-label": "Close", onClick: () => { ui.companionModalReason = ""; render(); } }, [icon("x", 13)]),
       ]),
       h("p", { class: "sf-modal-body", text: ui.companionModalReason }),
-      h("p", { class: "sf-modal-note", text: "Bundled ffmpeg.wasm already handles MP4, M4A, MKV, MOV, WebM, GIF, MP3, FLAC, WAV, Opus, trimming, and loudnorm with zero install. Add the free native companion for NVIDIA NVENC GPU encoding and files over 256 MB." }),
+      h("p", { class: "sf-modal-note", text: "Chrome's built-in FFmpeg already handles MP4, MKV, WebM, GIF, MP3, FLAC, trimming, and volume normalization without extra software. Download the companion folder from github.com/eric-rolph/streamforge, then run:" }),
       h("div", { class: "url-box", text: cmd }),
       h("div", { class: "sf-modal-actions" }, [
         h("button", { class: "btn-ghost", onClick: () => copyText(cmd, "Copied install command") }, [icon("copy", 12), "Copy command"]),

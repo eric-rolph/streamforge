@@ -4,7 +4,7 @@
     "description": "Extension title in Japanese (<= 45 chars)"
   },
   "extDesc": {
-    "message": "完全無料・外部アプリ不要の動画ダウンローダー。ライブサムネイル再生、HLS/DASHのMP4変換、内蔵FFmpeg、トリマー、追従サイドパネル対応。",
+    "message": "Web動画、HLS/DASHストリーム、音声、字幕をChrome内でローカル保存。ライブプレビュー、トリミング、内蔵FFmpeg対応。",
     "description": "Extension summary in Japanese (<= 132 chars)"
   }
 }

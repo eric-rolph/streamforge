@@ -4,7 +4,7 @@
     "description": "Extension title in German (<= 45 chars)"
   },
   "extDesc": {
-    "message": "100% kostenloser Video-Downloader ohne Begleit-App: Live-Vorschau, HLS/DASH zu MP4, integriertes FFmpeg, Trimmer & Seitenpanel.",
+    "message": "Lade Webvideos, HLS/DASH-Streams, Audio und Untertitel lokal in Chrome herunter. Mit Live-Vorschau, Zuschnitt und FFmpeg.",
     "description": "Extension summary in German (<= 132 chars)"
   }
 }

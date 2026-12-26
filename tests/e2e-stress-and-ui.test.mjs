@@ -457,7 +457,7 @@ try {
   await new Promise((r) => setTimeout(r, 250));
   const chips = await ev(dbCdp, `[...document.querySelectorAll('.preset-chip')].map(b => b.textContent)`);
   assert.deepEqual(chips, ["MP4", "MP3", "HQ GIF", "FLAC"], `Unexpected preset chips: ${JSON.stringify(chips)}`);
-  assert.ok(await ev(dbCdp, `document.body.textContent.includes('Frame-accurate trim') && document.body.textContent.includes('EBU R128 loudness norm')`), "Trim/loudnorm checkboxes missing in Dashboard");
+  assert.ok(await ev(dbCdp, `document.body.textContent.includes('Frame-accurate trim') && document.body.textContent.includes('Normalize volume')`), "Trim/normalize checkboxes missing in Dashboard");
   assert.ok(await ev(dbCdp, `Boolean(document.querySelector('.kbd-bar'))`), "Keyboard shortcut bar missing in Dashboard");
   await ev(dbCdp, `[...document.querySelectorAll('.scope-btn')].find(b => b.textContent === 'PowerShell')?.click()`);
   await new Promise((r) => setTimeout(r, 120));
@@ -482,7 +482,7 @@ try {
   await opCdp.send("Runtime.enable");
   await opCdp.send("Log.enable");
   await new Promise((r) => setTimeout(r, 900));
-  assert.ok(await ev(opCdp, `document.body.textContent.includes('4.6.0')`), "Options diagnostics missing 4.6.0");
+  assert.ok(await ev(opCdp, `document.body.textContent.includes('4.6.1')`), "Options diagnostics missing 4.6.1");
   assertNoPageErrors(opCdp, "options.html");
   console.log("  PASS  8. Interactive UI Automation — popup, sidepanel, dashboard & options all passed with 0 errors");
 

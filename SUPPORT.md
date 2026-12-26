@@ -1,70 +1,69 @@
-# StreamForge Support & Troubleshooting
+# StreamForge Support
 
-Welcome to the StreamForge support hub. Everything in StreamForge runs locally inside Chrome with no account, subscription, or remote server required.
+Everything in StreamForge runs locally inside Chrome. No account or external server is required.
 
-## Quick Links
+## Links
 
-- [Report a Bug](https://github.com/eric-rolph/streamforge/issues/new?template=bug_report.yml)
-- [Request a Feature](https://github.com/eric-rolph/streamforge/issues/new?template=feature_request.yml)
-- [All Open Issues](https://github.com/eric-rolph/streamforge/issues)
-- [StreamForge Homepage](https://ericrolph.com/streamforge.html)
-- [Privacy Policy](https://streamforge-privacy.pages.dev/privacy.html)
-- [README & Feature Overview](README.md)
+- [Report a bug](https://github.com/eric-rolph/streamforge/issues/new?template=bug_report.yml)
+- [Request a feature](https://github.com/eric-rolph/streamforge/issues/new?template=feature_request.yml)
+- [All issues](https://github.com/eric-rolph/streamforge/issues)
+- [Homepage](https://ericrolph.com/streamforge.html)
+- [Privacy policy](https://streamforge-privacy.pages.dev/privacy.html)
+- [README](README.md)
 
-## Frequently Asked Questions
+## Common questions
 
-### 1. Why isn't a video showing up yet?
-- **Start playback for 1–2 seconds:** Many modern video players only request their stream manifest (`.m3u8` / `.mpd`) or media URL after you click Play.
-- **Reload tabs opened before install/update:** Tabs that were already open before you installed or updated StreamForge need a quick refresh so the observer attaches cleanly.
-- **Check blocked domains:** Open **Settings** and confirm the site is not listed under **Custom blocked domains**.
+### A video is not showing up
+- Press Play for a second or two. Many players only request the `.m3u8` or `.mpd` playlist after playback starts.
+- Refresh tabs that were already open before you installed or updated StreamForge.
+- Check **Settings → Filters & sites → Blocked sites** to make sure the domain is not blocked.
 
-### 2. Why are YouTube or streaming-service (DRM) videos unavailable?
-- **YouTube:** Downloading from YouTube is disabled in both `manifest.json` and policy checks in compliance with Chrome Web Store policy.
-- **DRM / copy-protected streams:** StreamForge detects Widevine, PlayReady, FairPlay, `SAMPLE-AES`, and EME `setMediaKeys` and refuses to download or record protected streams.
+### YouTube or DRM videos are unavailable
+- YouTube is disabled in `manifest.json` and policy checks to comply with Chrome Web Store rules.
+- Streams protected with Widevine, PlayReady, FairPlay, `SAMPLE-AES`, or EME `setMediaKeys` are flagged and cannot be downloaded or recorded.
 
-### 3. How do live previews work in Queue & History? (Enabling local file playback)
-StreamForge displays muted looping mini-previews across Media cards, Queue transfers, and History entries while keeping CPU usage low (only 1–2 active preview players at a time, paused automatically via `IntersectionObserver` when scrolled out of view).
+### Previews in Queue and History
+Muted video previews play inside Media, Queue, and History while open and pause when scrolled out of view.
 
-To let completed downloads play directly from your disk in Queue and History:
+To let completed downloads play straight from disk:
 1. Open `chrome://extensions`.
-2. Find **StreamForge — Video & Media Studio** and click **Details**.
-3. Toggle **Allow access to file URLs** on.
+2. Click **Details** on **StreamForge**.
+3. Turn on **Allow access to file URLs**.
 
-If that toggle is left off (the Chrome default), StreamForge automatically falls back to a safe remote preview stream or captured poster frame.
+When that switch is off (Chrome's default), StreamForge falls back to a remote preview or saved poster image.
 
-### 4. How do I track videos as I scroll a page?
-Open the StreamForge **Side Panel** (side-panel icon in the popup header or right-click → **Open StreamForge Side Panel**). Follow-Page mode automatically highlights currently visible videos with an **On page** badge and a **Spotlight Strip**, and clicking a card scrolls you straight to that video.
+### Tracking videos as you scroll
+Open the **Side Panel** from the popup header or the right-click menu. Follow mode highlights the video currently in view and lets you jump to it in the list. You can turn it off with **Follow** in the panel or under **Settings → General → Follow videos while scrolling**.
 
-### 5. I dismissed the floating hover pill (`×`) — how do I restore it?
-Clicking `×` on the floating Quick-Grab pill only hides the pill on that site and **never** blocks media detection. To restore or manage hidden sites, open **Settings → Hidden hover-pill sites**.
+### Restoring a hidden hover button
+Clicking `×` on the floating Save button only hides that button for the current site. Detection stays on. Edit the list under **Settings → Filters & sites → Sites with hover button hidden**.
 
-### 6. How do I handle files larger than 256 MB or enable GPU encoding?
-Built-in pure-JS remuxing and bundled FFmpeg WebAssembly already handle `MP4`, `M4A`, `MKV`, `MOV`, `WebM`, 2-pass `GIF`, `MP3`, `FLAC`, `WAV`, `Opus`, trimming, and EBU R128 loudness normalization with zero install.
+### Desktop notifications
+Turn on **Settings → General → Download notifications**. Chrome will prompt for notification permission the first time you enable it.
 
-If you want NVIDIA NVENC / Intel QSV / AMD AMF hardware encoding or processing for files larger than 256 MB, install the optional free local FFmpeg Companion on Windows (requires Node.js >= 20 and `ffmpeg` on `PATH`, no admin rights needed):
+### Files over 256 MB or GPU encoding
+Chrome's built-in FFmpeg already handles MP4, M4A, MKV, MOV, WebM, GIF, MP3, FLAC, WAV, Opus, trimming, and volume normalization.
+
+For GPU encoding (NVENC, QSV, AMF) or files larger than 256 MB, open **Settings → Local FFmpeg companion (optional)**. Requires Windows, Node.js 20+, and `ffmpeg` on `PATH` (no admin rights needed):
 
 ```powershell
 .\companion\install-windows.ps1 -ExtensionId <YOUR_EXTENSION_ID>
 ```
 
-You can also click **Enable & test** under **Optional FFmpeg Companion** in **Settings**.
+### Subtitles and galleries
+- **Subtitles:** Open the **Subs** filter to preview or export VTT, SRT, ASS/SSA, or plain TXT.
+- **Galleries:** Open the **Gallery** tab to scan page images and download selected files together.
 
-### 7. Where are subtitles (VTT, SRT, ASS, TXT) and gallery tools?
-- **Subtitles:** Switch to the **Subs** tab in the Popup, Side Panel, or Studio Dashboard. StreamForge supports exporting subtitles as `VTT`, `SRT`, `ASS/SSA`, and clean `TXT` transcripts.
-- **Galleries:** Switch to the **Gallery** tab to scan page images and batch-save selected items.
+### Data, backups, and resetting settings
+- All preferences and history stay in local Chrome storage.
+- Clear completed items from **Queue** or **History**.
+- Export, import, or reset settings under **Settings → Advanced & diagnostics**.
 
-### 8. Privacy, local storage & resetting settings
-- StreamForge processes everything locally on your device — no analytics, accounts, or developer servers.
-- To clear download history, use **Clear finished** / **History** controls inside the extension.
-- To back up, migrate, or reset configuration, use **Export settings JSON**, **Import settings JSON**, or **Reset to defaults** in **Settings**.
-- Full policy: https://streamforge-privacy.pages.dev/privacy.html
+## Reporting a bug
 
-## How to File a Good Bug Report
-
-When opening an issue via the [Bug Report form](https://github.com/eric-rolph/streamforge/issues/new?template=bug_report.yml), please include:
-
-- **StreamForge version** (shown in **Settings**, e.g. `4.6.0`)
-- **Chrome version & OS** (e.g. Chrome 159 on Windows 11)
-- **Which surface you used** (Popup, Side Panel, Studio Dashboard, Settings, Hover Pill, or Optional Companion)
-- **Steps to reproduce** on a non-DRM, non-YouTube page
-- **Any error text** shown under `chrome://extensions` → StreamForge → **Errors**
+Use the [bug report form](https://github.com/eric-rolph/streamforge/issues/new?template=bug_report.yml) and include:
+- StreamForge version (shown at the top of **Settings**, e.g. `4.6.1`)
+- Chrome version and OS
+- Where it happened (popup, Side Panel, dashboard, Settings, hover button, or optional companion)
+- Steps to reproduce on a non-DRM, non-YouTube page
+- Any error text from `chrome://extensions` → StreamForge → **Errors**

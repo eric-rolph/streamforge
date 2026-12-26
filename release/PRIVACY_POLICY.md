@@ -1,7 +1,7 @@
 # StreamForge Privacy Policy
 
 **Effective date:** December 25, 2026  
-**Product:** StreamForge — Video & Media Studio (Chrome Extension v4.6.0)
+**Product:** StreamForge — Video & Media Studio (Chrome Extension v4.6.1)
 
 ## Summary
 

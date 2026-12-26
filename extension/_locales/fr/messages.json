@@ -4,7 +4,7 @@
     "description": "Extension title in French (<= 45 chars)"
   },
   "extDesc": {
-    "message": "Téléchargeur vidéo 100% gratuit sans appli externe : aperçus vidéo, HLS/DASH en MP4, FFmpeg intégré, découpe et panneau latéral.",
+    "message": "Téléchargez vidéos web, flux HLS/DASH, audio et sous-titres localement dans Chrome. Aperçus en direct, découpe et FFmpeg.",
     "description": "Extension summary in French (<= 132 chars)"
   }
 }

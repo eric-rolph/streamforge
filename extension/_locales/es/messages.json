@@ -4,7 +4,7 @@
     "description": "Extension title in Spanish (<= 45 chars)"
   },
   "extDesc": {
-    "message": "Descargador de video 100% gratis sin app externa: vistas previas en vivo, HLS/DASH a MP4, FFmpeg integrado, recorte y panel.",
+    "message": "Descarga videos web, streams HLS/DASH, audio y subtítulos localmente en Chrome. Con vistas previas, recorte y FFmpeg.",
     "description": "Extension summary in Spanish (<= 132 chars)"
   }
 }

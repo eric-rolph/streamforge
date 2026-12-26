@@ -318,7 +318,7 @@ function buildMockState(theme = "dark") {
 function buildInjectHarness(theme, view) {
   const mockState = buildMockState(theme);
   const diag = {
-    version: "4.6.0",
+    version: "4.6.1",
     trackedTabs: 3,
     totalDetectedItems: 4,
     activeDownloads: 1,
@@ -575,12 +575,12 @@ try {
                 <span class="brand-word">StreamForge</span>
                 <span class="amber-rule"></span>
               </div>
-              <h1 style="font-size:36px;">A full video studio built right into Chrome</h1>
-              <p class="lead" style="font-size:15px;margin-top:6px;">No companion app, no watermarks, no paywalls. Remux, trim, and convert locally with built-in FFmpeg.</p>
+              <h1 style="font-size:36px;">Download, preview, and trim video in Chrome</h1>
+              <p class="lead" style="font-size:15px;margin-top:6px;">Converts HLS, DASH, and web video locally using built-in FFmpeg. No separate desktop app required.</p>
             </div>
             <div class="stat-row" style="flex-shrink:0;padding-bottom:4px;">
-              <span class="stat-chip"><span class="dot"></span>Zero install</span>
-              <span class="stat-chip"><span class="dot amber"></span>100% free</span>
+              <span class="stat-chip"><span class="dot"></span>Runs in Chrome</span>
+              <span class="stat-chip"><span class="dot amber"></span>Built-in FFmpeg</span>
             </div>
           </div>
           <div class="deck-frame" style="flex:1;min-height:0;">
@@ -603,23 +603,23 @@ try {
           <div style="width:410px;display:flex;flex-direction:column;gap:18px;">
             <div class="amber-rule"></div>
             <h1 style="font-size:43px;">Preview full videos right inside the list</h1>
-            <p class="lead" style="font-size:16px;">Watch silent looping previews right inside each thumbnail card so you know exactly what you are saving. Strict viewport caps keep CPU usage low while you browse.</p>
+            <p class="lead" style="font-size:16px;">Muted previews loop inside each thumbnail so you can check a clip before saving. Pauses off-screen to keep CPU low.</p>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:4px;">
               <div style="background:#141920;border:1px solid #262E39;border-radius:8px;padding:12px 14px;">
-                <div style="font-size:14px;font-weight:700;color:#F3F5F8;">Dark &amp; Light themes</div>
-                <div style="font-size:12px;color:#8E9BAE;margin-top:3px;">Matches Chrome instantly</div>
+                <div style="font-size:14px;font-weight:700;color:#F3F5F8;">Dark and light themes</div>
+                <div style="font-size:12px;color:#8E9BAE;margin-top:3px;">Follows Chrome or toggles in one click</div>
               </div>
               <div style="background:#141920;border:1px solid #262E39;border-radius:8px;padding:12px 14px;">
-                <div style="font-size:14px;font-weight:700;color:#F3F5F8;">Honest DRM checks</div>
-                <div style="font-size:12px;color:#8E9BAE;margin-top:3px;">Flags Widevine &amp; EME</div>
+                <div style="font-size:14px;font-weight:700;color:#F3F5F8;">DRM detection</div>
+                <div style="font-size:12px;color:#8E9BAE;margin-top:3px;">Flags Widevine and EME clearly</div>
               </div>
               <div style="background:#141920;border:1px solid #262E39;border-radius:8px;padding:12px 14px;">
-                <div style="font-size:14px;font-weight:700;color:#F3F5F8;">HLS, DASH &amp; MP4</div>
-                <div style="font-size:12px;color:#8E9BAE;margin-top:3px;">H.264, HEVC, AAC, MP3</div>
+                <div style="font-size:14px;font-weight:700;color:#F3F5F8;">HLS, DASH, and MP4</div>
+                <div style="font-size:12px;color:#8E9BAE;margin-top:3px;">H.264, HEVC, AAC, and MP3</div>
               </div>
               <div style="background:#141920;border:1px solid #262E39;border-radius:8px;padding:12px 14px;">
-                <div style="font-size:14px;font-weight:700;color:#F3F5F8;">Subtitles &amp; galleries</div>
-                <div style="font-size:12px;color:#8E9BAE;margin-top:3px;">VTT, SRT, ASS &amp; images</div>
+                <div style="font-size:14px;font-weight:700;color:#F3F5F8;">Subtitles and galleries</div>
+                <div style="font-size:12px;color:#8E9BAE;margin-top:3px;">Export VTT, SRT, ASS, and images</div>
               </div>
             </div>
           </div>
@@ -647,10 +647,10 @@ try {
         `<div style="display:flex;flex-direction:column;height:100%;padding:32px 44px 36px;gap:18px;">
           <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:24px;">
             <div>
-              <h1 style="font-size:35px;">Follows the video you're scrolling past</h1>
-              <p class="lead" style="font-size:15px;margin-top:5px;">Dock StreamForge beside any feed. The Spotlight Strip highlights what's playing on screen and matches hovered Quick-Grab saves to the exact clip.</p>
+              <h1 style="font-size:35px;">Follows the video you are scrolling past</h1>
+              <p class="lead" style="font-size:15px;margin-top:5px;">Dock StreamForge in the Side Panel beside any feed. It highlights the active video on screen and matches hover saves to that clip.</p>
             </div>
-            <span class="stat-chip" style="flex-shrink:0;"><span class="dot"></span>Hide pill per site</span>
+            <span class="stat-chip" style="flex-shrink:0;"><span class="dot"></span>Hide hover button per site</span>
           </div>
           <div class="deck-frame" style="flex:1;min-height:0;display:flex;flex-direction:column;">
             <!-- Clean browser chrome bar -->
@@ -720,20 +720,20 @@ try {
           <div style="width:390px;display:flex;flex-direction:column;gap:18px;">
             <div class="amber-rule"></div>
             <h1 style="font-size:41px;">Watch thumbnails play in Queue and History</h1>
-            <p class="lead" style="font-size:16px;">Every finished and in-flight video stays recognizable at a glance — with live speed sparklines, segment heatmaps, and instant folder access.</p>
+            <p class="lead" style="font-size:16px;">See what is downloading or already saved at a glance, with speed graphs, segment maps, and one-click folder access.</p>
             <div style="display:flex;flex-direction:column;gap:10px;margin-top:4px;">
               <div style="display:flex;align-items:center;gap:12px;background:#141920;border:1px solid #262E39;border-radius:8px;padding:12px 14px;">
-                <div style="font-size:22px;font-weight:800;color:#F09A1A;width:54px;">8×</div>
+                <div style="font-size:22px;font-weight:800;color:#F09A1A;width:66px;flex-shrink:0;">8×</div>
                 <div>
-                  <div style="font-size:13.5px;font-weight:700;">Parallel Range Turbo</div>
+                  <div style="font-size:13.5px;font-weight:700;">Parallel range downloads</div>
                   <div style="font-size:12px;color:#8E9BAE;">Pause, resume, and automatic retries</div>
                 </div>
               </div>
               <div style="display:flex;align-items:center;gap:12px;background:#141920;border:1px solid #262E39;border-radius:8px;padding:12px 14px;">
-                <div style="font-size:22px;font-weight:800;color:#18B87A;width:54px;">OPFS</div>
+                <div style="font-size:16px;font-weight:800;color:#18B87A;width:66px;flex-shrink:0;white-space:nowrap;">48 MB+</div>
                 <div>
-                  <div style="font-size:13.5px;font-weight:700;">Low-RAM disk streaming</div>
-                  <div style="font-size:12px;color:#8E9BAE;">Spills large files (&gt;48 MB) cleanly to disk</div>
+                  <div style="font-size:13.5px;font-weight:700;">Streams large files to disk</div>
+                  <div style="font-size:12px;color:#8E9BAE;">Keeps browser memory low on long videos</div>
                 </div>
               </div>
             </div>
@@ -762,12 +762,12 @@ try {
         `<div style="display:flex;flex-direction:column;height:100%;padding:32px 44px 36px;gap:18px;">
           <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:24px;">
             <div>
-              <h1 style="font-size:35px;">100% local processing, total control</h1>
-              <p class="lead" style="font-size:15px;margin-top:5px;">Zero accounts, analytics, or cloud uploads. Customize filenames, concurrency, and per-site pill visibility.</p>
+              <h1 style="font-size:35px;">Simple settings, everything stays local</h1>
+              <p class="lead" style="font-size:15px;margin-top:5px;">Customize folders, filename templates, filters, and per-site hover buttons. No accounts or analytics.</p>
             </div>
             <div class="stat-row" style="flex-shrink:0;padding-bottom:4px;">
-              <span class="stat-chip"><span class="dot"></span>Zero tracking</span>
-              <span class="stat-chip"><span class="dot amber"></span>Built-in FFmpeg</span>
+              <span class="stat-chip"><span class="dot"></span>No tracking</span>
+              <span class="stat-chip"><span class="dot amber"></span>Local processing</span>
             </div>
           </div>
           <div class="deck-frame" style="flex:1;min-height:0;">
@@ -792,13 +792,13 @@ try {
               <img src="${iconUri}" style="width:36px;height:36px;border-radius:8px;">
               <div>
                 <div style="font-size:17px;font-weight:800;letter-spacing:-0.02em;line-height:1.1;">StreamForge</div>
-                <div style="font-size:11px;font-weight:600;color:#18B87A;margin-top:2px;">100% Free &amp; Local</div>
+                <div style="font-size:11px;font-weight:600;color:#18B87A;margin-top:2px;">Free &amp; Open Source</div>
               </div>
             </div>
             <div>
               <div class="amber-rule" style="margin-bottom:12px;"></div>
-              <h1 style="font-size:24px;line-height:1.12;">Save web video, 100% locally.</h1>
-              <p class="lead" style="font-size:12px;margin-top:8px;">No companion app or paywalls</p>
+              <h1 style="font-size:24px;line-height:1.12;">Save web video locally in Chrome.</h1>
+              <p class="lead" style="font-size:12px;margin-top:8px;">Live previews, trimming, and FFmpeg</p>
             </div>
           </div>
           <div style="flex:1;position:relative;">
@@ -826,12 +826,12 @@ try {
               <img src="${iconUri}" style="width:46px;height:46px;border-radius:11px;">
               <div>
                 <div style="font-size:24px;font-weight:800;letter-spacing:-0.025em;line-height:1.05;">StreamForge</div>
-                <div style="font-size:12.5px;font-weight:600;color:#18B87A;margin-top:3px;">Free, open-source &amp; local-first</div>
+                <div style="font-size:12.5px;font-weight:600;color:#18B87A;margin-top:3px;">Free &amp; Open Source &middot; Chrome Extension</div>
               </div>
             </div>
             <div class="amber-rule" style="width:44px;"></div>
-            <h1 style="font-size:48px;line-height:1.04;">Zero-install video studio inside Chrome.</h1>
-            <p class="lead" style="font-size:16.5px;">Live autoplaying previews, Follow-Page side panel, pure-JS HLS/DASH remuxing, and built-in FFmpeg — no accounts, watermarks, or tracking.</p>
+            <h1 style="font-size:48px;line-height:1.04;">Download and trim web video right in Chrome.</h1>
+            <p class="lead" style="font-size:16.5px;">Live video previews, a Side Panel that follows your scroll, HLS/DASH to MP4 conversion, and built-in FFmpeg.</p>
           </div>
           <div style="flex:1;position:relative;height:434px;">
             <div class="deck-frame" style="position:absolute;top:0;left:0;right:68px;bottom:0;">

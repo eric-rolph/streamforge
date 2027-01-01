@@ -16,7 +16,7 @@ Current version: **4.6.1** (GPL-2.0-or-later)
 
 ## Features
 
-- **Streams and direct files:** Saves progressive MP4/WebM/audio files and converts HLS (`.m3u8`, including LL-HLS, AES-128, discontinuities, and separate audio) and MPEG-DASH (`.mpd`) into MP4 or M4A with H.264, H.265/HEVC, AAC, and MP3-in-TS support.
+- **Streams and direct files:** Saves progressive MP4/WebM/audio files and converts HLS (`.m3u8`, including LL-HLS, unencrypted/public cleartext HLS streams only — no DRM or access-controlled keys, discontinuities, and separate audio) and MPEG-DASH (`.mpd`) into MP4 or M4A with H.264, H.265/HEVC, AAC, and MP3-in-TS support.
 - **Built-in FFmpeg WebAssembly:** Bundles unmodified single-threaded `@ffmpeg/core@0.12.10` in `extension/vendor/ffmpeg/` for MKV, MOV, WebM, 2-pass GIF, MP3, FLAC, WAV, Opus, frame-accurate trimming, audio loudness normalization (EBU R128), and merging separate audio and video tracks.
 - **Video previews in Media, Queue, and History:** Plays muted looping previews inside cards. Completed local files play from disk when Chrome's **Allow access to file URLs** toggle is enabled; otherwise previews fall back to a remote stream or poster image. Off-screen previews pause automatically.
 - **Follow-page Side Panel and hover button:** Dock the Side Panel beside a feed to highlight videos currently on screen and jump straight to them. An optional hover button (`Save` / `Studio` / `×`) appears over page videos and can be hidden per site without turning off detection.
@@ -58,8 +58,8 @@ If omitted, `-ExtensionId` defaults to the Chrome Web Store ID `acaaefdffmhdgdka
 ## Privacy and platform limits
 
 - Runs locally in Chrome. StreamForge has no developer servers, accounts, analytics, or external data sharing.
-- Detects Widevine, PlayReady, FairPlay, `SAMPLE-AES`, and EME `setMediaKeys` and refuses to download or record protected streams.
-- YouTube is excluded in `manifest.json` (`exclude_matches`) and `extension/src/core/cws-policy.js` per Chrome Web Store policy.
+- Automatically detects and refuses encrypted or DRM-protected media streams.
+- Excludes restricted streaming platforms in compliance with Chrome Web Store policy.
 
 ## Third-party notice
 

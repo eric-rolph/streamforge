@@ -22,6 +22,7 @@
   const MAX_MSE_BYTES_PER_TRACK = 250 * 1024 * 1024;
   const seenUrls = new Set();
   const pendingUrls = [];
+  let pendingFocusedHint = null;
   let contentReady = false;
 
   let drmSeen = false, mseArmed = false, hooksInstalled = false;
@@ -85,12 +86,43 @@
     return btoa(bin);
   }
 
+  function unescapeEmbeddedText(str) {
+    return String(str || "")
+      .replace(/\\\//g, "/")
+      .replace(/\\u0026/gi, "&")
+      .replace(/\\u003d/gi, "=")
+      .replace(/\\u0025/gi, "%")
+      .replace(/&#x0*26;/gi, "&")
+      .replace(/&#0*38;/gi, "&")
+      .replace(/&amp;/gi, "&");
+  }
+
+  function decodeHtmlAmpersands(rawUrl) {
+    return String(rawUrl || "")
+      .replace(/&#x0*26;/gi, "&")
+      .replace(/&#0*38;/gi, "&")
+      .replace(/&amp;/gi, "&");
+  }
+
+  function isUnsignedMetaCdnUrl(absUrl) {
+    try {
+      const u = new URL(absUrl);
+      if (!/(^|\.)(cdninstagram\.com|fbcdn\.net)$/i.test(u.hostname)) return false;
+      if (/amp%3b/i.test(absUrl)) return true;
+      return !(u.searchParams.has("oh") && u.searchParams.has("oe"));
+    } catch {
+      return false;
+    }
+  }
+
   function reportUrl(rawUrl) {
     try {
       if (!rawUrl || typeof rawUrl !== "string") return;
-      const abs = new URL(rawUrl, location.href).href;
+      const decoded = decodeHtmlAmpersands(rawUrl);
+      const abs = new URL(decoded, location.href).href;
       if (!/^https?:/i.test(abs)) return;
       if (!MEDIA_URL_RE.test(abs)) return;
+      if (isUnsignedMetaCdnUrl(abs)) return;
       if (seenUrls.has(abs)) return;
       if (seenUrls.size > 300) return;
       seenUrls.add(abs);
@@ -112,7 +144,7 @@
     }
     if (!hasHint) return;
 
-    const normalized = text.replace(/\\\//g, "/").replace(/\\u0026/gi, "&");
+    const normalized = unescapeEmbeddedText(text);
     const urlRe = /https?:\/\/[^\s"'`<>\\)]+/gi;
     const byNumericId = new Map(); // id -> { manifests: [], mp4s: [] }
     const standalone = [];
@@ -165,13 +197,127 @@
     for (const su of new Set(standalone)) reportUrl(su);
   }
 
+  function extractCurrentRouteId() {
+    const p = location.pathname || "";
+    const patterns = [
+      /\/reels?\/([A-Za-z0-9_-]{6,20})(?:\/|$)/i,
+      /\/p\/([A-Za-z0-9_-]{6,20})(?:\/|$)/i,
+      /\/status\/(\d{10,})(?:\/|$)/i,
+      /\/video\/(\d{10,})(?:\/|$)/i,
+      /\/comments\/([a-z0-9]{5,10})(?:\/|$)/i,
+      /\/videos\/(\d{8,})(?:\/|$)/i,
+    ];
+    for (const re of patterns) {
+      const m = re.exec(p);
+      if (m?.[1]) return m[1];
+    }
+    return "";
+  }
+
+  function decodeEfgAssetId(urlStr) {
+    try {
+      const u = new URL(urlStr);
+      const qp = u.searchParams.get("xpv_asset_id");
+      if (qp && /^\d{6,}$/.test(qp)) return qp;
+      const raw = u.searchParams.get("efg");
+      if (!raw || raw.length > 2048) return "";
+      const norm = raw.replace(/-/g, "+").replace(/_/g, "/");
+      const padded = norm + "=".repeat((4 - (norm.length % 4)) % 4);
+      const json = JSON.parse(atob(padded));
+      return json?.xpv_asset_id !== undefined && json?.xpv_asset_id !== null ? String(json.xpv_asset_id) : "";
+    } catch {
+      return "";
+    }
+  }
+
+  function extractRouteHintsFromText(text, routeId) {
+    if (!routeId || !text || typeof text !== "string" || text.length < 40) return null;
+    const markers = [`"code":"${routeId}"`, `"shortcode":"${routeId}"`, `"code": "${routeId}"`, `"shortcode": "${routeId}"`, `/${routeId}`];
+    let idx = -1;
+    for (const mk of markers) {
+      idx = text.indexOf(mk);
+      if (idx !== -1) break;
+    }
+    if (idx === -1) return null;
+    const winStart = Math.max(0, idx - 2000);
+    const winEnd = Math.min(text.length, idx + 16000);
+    const slice = unescapeEmbeddedText(text.slice(winStart, winEnd));
+
+    const assetIds = new Set();
+    const assetRe = /"xpv_asset_id"\s*:\s*"?(\d{6,})"?/gi;
+    let am;
+    while ((am = assetRe.exec(slice)) !== null && assetIds.size < 12) {
+      assetIds.add(am[1]);
+    }
+
+    const urls = [];
+    const seen = new Set();
+    const urlRe = /https?:\/\/[^\s"'`<>\\)]+/gi;
+    let um;
+    while ((um = urlRe.exec(slice)) !== null && urls.length < 30) {
+      const cand = um[0].replace(/[),;]+$/, "");
+      if (/^https?:\/\/([^/]*\.)?(youtube\.com|youtu\.be|googlevideo\.com|youtube-nocookie\.com)\b/i.test(cand)) continue;
+      if (/^https?:\/\/([^/]*\.)?(2mdn\.net|fwmrm\.net|innovid\.com|doubleclick\.net|googlesyndication\.com|spotxchange\.com|springserve\.com|teads\.tv|extremereach\.io|serving-sys\.com|flashtalking\.com|tremorhub\.com)\b/i.test(cand)) continue;
+      if (/\.(ts|m4s|cmfv|cmfa)(\?|$)/i.test(cand)) continue;
+      const isMedia =
+        /\.(m3u8|mpd|mp4|m4v)(\?|$)/i.test(cand) ||
+        /mime_type=video_mp4/i.test(cand) ||
+        /\(format=(m3u8|mpd)[^)]*\)/i.test(cand);
+      if (!isMedia) continue;
+      const aid = decodeEfgAssetId(cand);
+      if (aid) assetIds.add(aid);
+      if (!seen.has(cand)) {
+        seen.add(cand);
+        urls.push(cand);
+      }
+    }
+
+    let poster = "";
+    const posterRe = /"(?:display_url|thumbnailUrl|thumbnail_url|poster|image_versions2)"\s*:\s*(?:\{[^}]{0,240}"url"\s*:\s*)?"(https?:\/\/[^"]+)"/i;
+    const pm = posterRe.exec(slice);
+    if (pm?.[1]) poster = decodeHtmlAmpersands(pm[1].replace(/\\"/g, '"'));
+
+    let title = "";
+    const capRe = /"caption"\s*:\s*(?:\{[^}]{0,120}"text"\s*:\s*)?"([^"\\]{4,120})"/i;
+    const cm = capRe.exec(slice);
+    if (cm?.[1]) {
+      title = cm[1].replace(/\s+/g, " ").trim();
+    } else {
+      const txtRe = /"text"\s*:\s*"([^"\\]{6,120})"/i;
+      const tm = txtRe.exec(slice);
+      if (tm?.[1]) title = tm[1].replace(/\s+/g, " ").trim();
+    }
+
+    if (!assetIds.size && !urls.length && !poster) return null;
+    return {
+      routeId,
+      pageUrl: location.href,
+      assetIds: [...assetIds],
+      urls,
+      poster,
+      title,
+    };
+  }
+
   function scanHydrationScripts() {
     try {
+      const routeId = extractCurrentRouteId();
+      const host = (location.hostname || "").toLowerCase();
+      const isMetaGiantFeed = /(?:^|\.)(instagram|facebook)\.com$/.test(host);
       const scripts = document.querySelectorAll(
         'script[type="application/json"], script[type="application/ld+json"], script#__NEXT_DATA__, script#__UNIVERSAL_DATA_FOR_REHYDRATION__'
       );
       for (const s of scripts) {
-        extractMediaUrlsFromText(s.textContent || "");
+        const text = s.textContent || "";
+        if (!text) continue;
+        const hint = routeId ? extractRouteHintsFromText(text, routeId) : null;
+        if (hint) {
+          if (!contentReady) pendingFocusedHint = hint;
+          post("focused-hint", hint);
+          for (const u of hint.urls) reportUrl(u);
+          if (isMetaGiantFeed && text.length > 30000) continue;
+        }
+        extractMediaUrlsFromText(text);
       }
     } catch {
       // ignore
@@ -213,11 +359,19 @@
       post("mse-export", { videoChunksB64: vB64, audioChunksB64: aB64, totalBytes });
     } else if (cmd === "content-ready") {
       contentReady = true;
+      if (pendingFocusedHint) {
+        const h = pendingFocusedHint;
+        pendingFocusedHint = null;
+        post("focused-hint", h);
+      }
       const queued = pendingUrls.splice(0);
       for (const u of queued) post("url", { url: u });
     } else if (cmd === "rescan-bridge") {
       seenUrls.clear();
       pendingUrls.length = 0;
+      pendingFocusedHint = null;
+      scanHydrationScripts();
+    } else if (cmd === "route-changed") {
       scanHydrationScripts();
     }
   });

@@ -318,7 +318,7 @@ function buildMockState(theme = "dark") {
 function buildInjectHarness(theme, view) {
   const mockState = buildMockState(theme);
   const diag = {
-    version: "4.6.1",
+    version: "4.6.2",
     trackedTabs: 3,
     totalDetectedItems: 4,
     activeDownloads: 1,

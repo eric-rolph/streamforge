@@ -310,6 +310,8 @@ chrome.webRequest?.onHeadersReceived?.addListener(
       sizeBytes: isManifest || info.wasByteSliced ? 0 : contentLength,
       ...(info.resolutionHint ? { resolution: info.resolutionHint } : {}),
       ...(info.assetId ? { assetId: info.assetId } : {}),
+      ...(info.qualityScore ? { qualityScore: info.qualityScore } : {}),
+      ...(info.codecHint ? { codecHint: info.codecHint } : {}),
       isRawSegment: info.isSegment,
       headers: reqHeaders,
       fallbackTitle: info.filenameHint ? info.filenameHint.replace(/\.[a-z0-9]{2,5}$/i, "") : undefined,
@@ -583,6 +585,13 @@ chrome.commands?.onCommand?.addListener(safeAsync(async (command) => {
     const snap = store.buildSnapshot(tab.id);
     const top = snap.tabItems.find((it) => !it.isRawSegment && !it.isDrm && it.kind !== "subtitle");
     if (top) {
+      if (top.suggestedAudioId) {
+        const audioItem = store.getItemById(top.suggestedAudioId);
+        if (audioItem) {
+          downloads.startPairMerge({ videoItem: top, audioItem }).catch(() => {});
+          return;
+        }
+      }
       downloads.startDownload({ item: top, format: top.kind === "audio" ? "m4a" : "mp4" }).catch(() => {});
     }
   }
@@ -638,6 +647,13 @@ async function handleMessageAsync(msg, sender) {
             ? sender.tab?.url || msg.pageUrl || ""
             : msg.pageUrl || sender.tab?.url || "";
         store.updateVideoPosters(senderTabId, msg.entries || [], pageUrl);
+      }
+      return {};
+    }
+
+    case MSG.CONTENT_FOCUSED_HINT: {
+      if (senderTabId >= 0 && msg.hint && !isRestrictedPlatformUrl(sender.tab?.url)) {
+        store.setFocusedHint(senderTabId, msg.hint);
       }
       return {};
     }
@@ -708,6 +724,8 @@ async function handleMessageAsync(msg, sender) {
             ext: cls.ext,
             ...(cls.resolutionHint ? { resolution: cls.resolutionHint } : {}),
             ...(cls.assetId ? { assetId: cls.assetId } : {}),
+            ...(cls.qualityScore ? { qualityScore: cls.qualityScore } : {}),
+            ...(cls.codecHint ? { codecHint: cls.codecHint } : {}),
             pageUrl: sender.tab?.url || "",
             headers,
             source: "page-bridge",
@@ -1030,13 +1048,15 @@ async function handleMessageAsync(msg, sender) {
     }
 
     case MSG.OPEN_DASHBOARD: {
-      const dashUrl = chrome.runtime.getURL("src/ui/dashboard.html");
-      const existingTabs = await chrome.tabs.query({ url: dashUrl });
+      const baseDashUrl = chrome.runtime.getURL("src/ui/dashboard.html");
+      const targetUrl = msg.focusItemId ? `${baseDashUrl}#focus=${encodeURIComponent(String(msg.focusItemId))}` : baseDashUrl;
+      const existingTabs = await chrome.tabs.query({ url: `${baseDashUrl}*` });
       if (existingTabs?.length) {
-        await chrome.tabs.update(existingTabs[0].id, { active: true });
+        const patch = msg.focusItemId ? { active: true, url: targetUrl } : { active: true };
+        await chrome.tabs.update(existingTabs[0].id, patch);
         await chrome.windows?.update?.(existingTabs[0].windowId, { focused: true });
       } else {
-        await chrome.tabs.create({ url: dashUrl });
+        await chrome.tabs.create({ url: targetUrl });
       }
       return {};
     }

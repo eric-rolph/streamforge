@@ -62,7 +62,7 @@ For GPU encoding (NVENC, QSV, AMF) or files larger than 256 MB, open **Settings 
 ## Reporting a bug
 
 Use the [bug report form](https://github.com/eric-rolph/streamforge/issues/new?template=bug_report.yml) and include:
-- StreamForge version (shown at the top of **Settings**, e.g. `4.6.1`)
+- StreamForge version (shown at the top of **Settings**, e.g. `4.6.2`)
 - Chrome version and OS
 - Where it happened (popup, Side Panel, dashboard, Settings, hover button, or optional companion)
 - Steps to reproduce on a non-DRM, non-YouTube page

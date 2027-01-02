@@ -1,6 +1,12 @@
 import { buildCurlCommand, buildFfmpegCommand, buildYtDlpCommand } from "../core/cli-exporter.js";
 import { COMPANION_FORMATS, COMPANION_HW_FORMATS, MSG } from "../core/constants.js";
-import { formatBitrate, formatBytes, formatDuration } from "../core/media-classifier.js";
+import {
+  formatBitrate,
+  formatBytes,
+  formatDuration,
+  formatFriendlyJobError,
+  stripFolderPrefix,
+} from "../core/media-classifier.js";
 import { icon } from "./icons.js";
 import { buildTransferThumbItem, canAutoplayThumb, ThumbPlayerManager } from "./thumb-player.js";
 
@@ -393,6 +399,7 @@ function renderLeftColumn(items) {
           "div",
           {
             class: `studio-list-thumb ${isThumbLoading ? "is-loading" : ""}`,
+            "data-thumb-id": canAutoplayThumb(it, ui.state.settings) ? it.id : undefined,
             onMouseenter: canAutoplayThumb(it, ui.state.settings) ? () => thumbPlayers.setHovered(it.id) : undefined,
             onMouseleave: canAutoplayThumb(it, ui.state.settings) ? () => thumbPlayers.setHovered(null) : undefined,
           },
@@ -400,7 +407,6 @@ function renderLeftColumn(items) {
             it.poster
               ? h("img", { src: it.poster, alt: "", loading: "lazy" })
               : icon(it.kind === "audio" || it.isAudioOnly ? "music" : it.kind === "subtitle" ? "subtitles" : "film", 14),
-            canAutoplayThumb(it, ui.state.settings) ? thumbPlayers.getOrCreateVideo(it) : null,
             canAutoplayThumb(it, ui.state.settings)
               ? h("div", { class: "thumb-progress" }, [h("span", { class: "thumb-progress-fill" })])
               : null,
@@ -1122,12 +1128,12 @@ function renderTransferThumb(entry, prefix) {
     "div",
     {
       class: "job-thumb is-compact",
+      "data-thumb-id": canPlay ? thumbItem.id : undefined,
       onMouseenter: canPlay ? () => transferThumbPlayers.setHovered(thumbItem.id) : undefined,
       onMouseleave: canPlay ? () => transferThumbPlayers.setHovered(null) : undefined,
     },
     [
       entry.poster ? h("img", { src: entry.poster, alt: "", loading: "lazy" }) : icon(iconName, 14),
-      canPlay ? transferThumbPlayers.getOrCreateVideo(thumbItem) : null,
       canPlay ? h("div", { class: "thumb-progress" }, [h("span", { class: "thumb-progress-fill" })]) : null,
       isRec
         ? h("span", { class: "thumb-duration is-live", text: "LIVE" })
@@ -1219,7 +1225,11 @@ function renderRightColumn() {
                 renderTransferThumb(job, "job"),
                 h("div", { class: "job-meta" }, [
                   h("div", { class: "job-head" }, [
-                    h("span", { class: "job-title", text: job.filename || job.title }),
+                    h("span", {
+                      class: "job-title",
+                      title: job.filename || job.title || "",
+                      text: stripFolderPrefix(job.filename || job.title),
+                    }),
                     h("span", {
                       class: "badge",
                       text: (job.format || "MP4").toUpperCase(),
@@ -1247,7 +1257,21 @@ function renderRightColumn() {
                 }),
                 h("span", { text: job.speedBps > 0 ? `${formatBytes(job.speedBps)}/s` : job.status }),
               ]),
-              job.status === "error" && job.error ? h("div", { class: "job-error", text: job.error }) : null,
+              job.status === "error" && job.error
+                ? (() => {
+                    const friendly = formatFriendlyJobError(job.error);
+                    const showDetails = job.error !== friendly || job.error.length > 90;
+                    return h("div", { class: "job-error" }, [
+                      h("div", { text: friendly }),
+                      showDetails
+                        ? h("details", { class: "job-error-details" }, [
+                            h("summary", { text: "Details" }),
+                            h("code", { class: "job-error-raw", text: job.error }),
+                          ])
+                        : null,
+                    ]);
+                  })()
+                : null,
               h("div", { class: "job-actions" }, [
                 job.status === "recording"
                   ? h("button", { class: "btn-primary is-record", onClick: () => sendMsg(MSG.STOP_LIVE_RECORDING, { jobId: job.id }) }, [
@@ -1297,7 +1321,11 @@ function renderRightColumn() {
                 renderTransferThumb(entry, "hist"),
                 h("div", { class: "job-meta" }, [
                   h("div", { class: "job-head" }, [
-                    h("span", { class: "job-title", text: entry.filename || entry.title }),
+                    h("span", {
+                      class: "job-title",
+                      title: entry.filename || entry.title || "",
+                      text: stripFolderPrefix(entry.filename || entry.title),
+                    }),
                     h("span", { class: "badge", text: (entry.format || "MP4").toUpperCase() }),
                   ]),
                   h("div", { class: "job-stats" }, [
@@ -1568,4 +1596,21 @@ document.addEventListener("keydown", (ev) => {
   }
 });
 
+function applyHashFocus() {
+  const m = /^#focus=(.+)$/.exec(location.hash || "");
+  if (m?.[1]) {
+    try {
+      ui.selectedId = decodeURIComponent(m[1]);
+    } catch {
+      ui.selectedId = m[1];
+    }
+  }
+}
+
+window.addEventListener("hashchange", () => {
+  applyHashFocus();
+  render();
+});
+
+applyHashFocus();
 refreshState();

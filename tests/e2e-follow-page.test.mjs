@@ -195,7 +195,7 @@ try {
   await sideCdp.send("Log.enable");
 
   const diag0 = await ev(sideCdp, `new Promise(r => chrome.runtime.sendMessage({ type: "sf:get-diagnostics" }, r))`);
-  assert.equal(diag0?.diagnostics?.version, "4.6.1", `Expected 4.6.1, got ${diag0?.diagnostics?.version}`);
+  assert.equal(diag0?.diagnostics?.version, "4.6.2", `Expected 4.6.2, got ${diag0?.diagnostics?.version}`);
 
   // Wait for feed tabId & all 3 videos detected
   let feedTabId = null;
@@ -270,9 +270,16 @@ try {
   const v2Rect = await ev(pageCdp, `(() => { const r = document.getElementById('v2').getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom }; })()`);
   await pageCdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: Math.round(v2Rect.left + 80), y: Math.round(v2Rect.top + 80) });
   await new Promise((r) => setTimeout(r, 500));
-  // Click the Save button inside the pill (positioned at top: rect.top + 10, left: rect.right - 220; Save button is ~120px from left edge of pill)
-  const pillX = Math.round(Math.max(8, v2Rect.right - 220) + 122);
-  const pillY = Math.round(Math.max(8, v2Rect.top + 10) + 14);
+  // Click the Save button inside the pill (located flush inside top-right corner of v2)
+  const pillRect = await ev(pageCdp, `(() => {
+    const h = [...document.body.children].find(el => el.tagName === 'DIV' && getComputedStyle(el).position === 'fixed' && getComputedStyle(el).zIndex === '2147483647');
+    if (!h) return null;
+    const r = h.getBoundingClientRect();
+    return { display: h.style.display, left: r.left, top: r.top, right: r.right, height: r.height };
+  })()`);
+  assert.ok(pillRect && pillRect.display === "block", `Quick-Grab pill did not appear on v2: ${JSON.stringify(pillRect)}`);
+  const pillX = Math.round(pillRect.left + 122);
+  const pillY = Math.round(pillRect.top + pillRect.height / 2);
   await pageCdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pillX, y: pillY });
   await pageCdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: pillX, y: pillY, button: "left", clickCount: 1 });
   await pageCdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pillX, y: pillY, button: "left", clickCount: 1 });

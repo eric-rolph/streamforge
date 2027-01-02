@@ -1,5 +1,5 @@
 import { DEFAULT_SETTINGS, MSG } from "../core/constants.js";
-import { detectAudioVideoSiblings, normalizeMediaUrl } from "../core/media-classifier.js";
+import { detectAudioVideoSiblings, hasMetaCdnSignature, normalizeMediaUrl } from "../core/media-classifier.js";
 
 const SESSION_MEDIA_KEY = "sf_session_tabs_v1";
 const LOCAL_SETTINGS_KEY = "sf_settings_v1";
@@ -91,6 +91,8 @@ export class StateStore {
         drmDetected: false,
         mseCodecs: [],
         videoPosters: [],
+        focusedHint: null,
+        lastRouteChangeAt: 0,
         contentConnected: false,
         mseCapture: { armed: false, videoBytes: 0, audioBytes: 0, chunks: 0, blockedByDrm: false },
       };
@@ -108,15 +110,27 @@ export class StateStore {
   updatePageMeta(tabId, meta = {}, { fromContent = false } = {}) {
     const tab = this.getTabState(tabId);
     if (fromContent) tab.contentConnected = true;
+    const prevPageUrl = tab.pageMeta?.pageUrl || "";
+    const nextPageUrl = meta.pageUrl || prevPageUrl;
+    if (prevPageUrl && nextPageUrl && getOriginAndPath(prevPageUrl) !== getOriginAndPath(nextPageUrl)) {
+      tab.lastRouteChangeAt = Date.now();
+      if (tab.focusedHint && getOriginAndPath(tab.focusedHint.pageUrl || "") !== getOriginAndPath(nextPageUrl)) {
+        tab.focusedHint = null;
+      }
+    }
     tab.pageMeta = { ...tab.pageMeta, ...meta };
     const videoItems = [...tab.items.values()].filter(
       (i) => !i.isRawSegment && ["video", "hls-master", "hls-media", "dash-mpd"].includes(i.kind)
     );
-    // Backfill title/poster cautiously so a single page meta never contaminates older SPA feed videos
+    const samePageVideoCount = videoItems.filter(
+      (i) => !i.pageUrl || !meta.pageUrl || i.pageUrl === meta.pageUrl
+    ).length;
+    // Only backfill title/poster when a single video belongs to this route so SPA feeds never cross-contaminate titles
     for (const item of tab.items.values()) {
       const samePage = !item.pageUrl || !meta.pageUrl || item.pageUrl === meta.pageUrl;
       if (
         samePage &&
+        samePageVideoCount <= 1 &&
         !item.domMatched &&
         (!item.title || item.title === "Untitled media" || item.title === item.fallbackTitle || item.titleSource === "page-meta") &&
         meta.title
@@ -136,6 +150,29 @@ export class StateStore {
     this.scheduleBroadcast();
   }
 
+  setFocusedHint(tabId, hint = {}) {
+    const tab = this.getTabState(tabId);
+    if (!hint || typeof hint !== "object") return;
+    tab.contentConnected = true;
+    const assetIds = [...new Set((Array.isArray(hint.assetIds) ? hint.assetIds : []).map((x) => String(x || "").trim()).filter(Boolean))];
+    const urls = [...new Set((Array.isArray(hint.urls) ? hint.urls : []).map((u) => String(u || "").trim()).filter(Boolean))];
+    tab.focusedHint = {
+      routeId: String(hint.routeId || ""),
+      pageUrl: String(hint.pageUrl || tab.pageMeta?.pageUrl || ""),
+      assetIds,
+      urls,
+      canonicalUrls: urls.map((u) => normalizeMediaUrl(u)),
+      poster: String(hint.poster || ""),
+      title: String(hint.title || ""),
+      updatedAt: Date.now(),
+    };
+    const changed = this.reconcileActiveMatches(tab);
+    if (changed) {
+      this.schedulePersistSession();
+      this.scheduleBroadcast();
+    }
+  }
+
   updateVideoPosters(tabId, entries = [], pageUrl = "") {
     const tab = this.getTabState(tabId);
     tab.contentConnected = true;
@@ -149,32 +186,116 @@ export class StateStore {
       visibleRatio: Number(e?.visibleRatio) || (e?.inViewport ? 1 : 0),
       inViewport: Boolean(e?.inViewport),
       isPlaying: Boolean(e?.isPlaying),
+      isFocused: Boolean(e?.isFocused),
+      routeId: String(e?.routeId || ""),
       pageUrl: String(e?.pageUrl || pageUrl || tab.pageMeta?.pageUrl || ""),
     }));
     tab.videoPosters = normalized;
 
-    let changed = false;
-    for (const item of tab.items.values()) {
-      if (item.domActive || item.domPlaying || item.domVisibleRatio) {
-        item.domActive = false;
-        item.domPlaying = false;
-        item.domVisibleRatio = 0;
-        changed = true;
-      }
-    }
-    for (const item of tab.items.values()) {
-      if (this.applyDomPosterMatch(tab, item)) changed = true;
-    }
+    const changed = this.reconcileActiveMatches(tab);
     if (changed) {
       this.schedulePersistSession();
       this.scheduleBroadcast();
     }
   }
 
+  reconcileActiveMatches(tab) {
+    let changed = false;
+    for (const item of tab.items.values()) {
+      if (item.domActive || item.domPlaying || item.domVisibleRatio || item.domMatchKind === "active-stream" || item.domMatchKind === "focused-hint") {
+        item.domActive = false;
+        item.domPlaying = false;
+        item.domVisibleRatio = 0;
+        if (item.domMatchKind === "active-stream" || item.domMatchKind === "focused-hint") {
+          item.domMatched = false;
+          item.domMatchKind = "";
+        }
+        changed = true;
+      }
+    }
+    for (const item of tab.items.values()) {
+      if (this.applyDomPosterMatch(tab, item)) changed = true;
+    }
+
+    // Pass 2.5: When no direct src/token/hint match is domActive yet, match the focused/playing in-viewport
+    // video element against candidate streams by aspect ratio, duration, route URL, and recent network activity.
+    const hasActive = [...tab.items.values()].some((i) => i.domActive && !i.isRawSegment && !i.isAudioOnly);
+    if (!hasActive && (tab.videoPosters || []).length > 0) {
+      const activeEntry = pickPrimaryViewportEntry(tab.videoPosters);
+      if (activeEntry) {
+        const entryNums = [...extractIdTokens(activeEntry.poster)].filter((t) => /^\d{8,}$/.test(t));
+        const now = Date.now();
+        let bestItem = null;
+        let bestScore = 0;
+        for (const item of tab.items.values()) {
+          if (item.isRawSegment || item.isDrm || item.isAudioOnly) continue;
+          if (!["video", "hls-master", "hls-media", "dash-mpd"].includes(item.kind)) continue;
+          const itemNums = [...extractIdTokens(item.url)].filter((t) => /^\d{8,}$/.test(t));
+          if (itemNums.length > 0 && entryNums.length > 0 && !itemNums.some((n) => entryNums.includes(n))) continue;
+
+          let score = 0;
+          if (item.width > 0 && item.height > 0 && activeEntry.width > 0 && activeEntry.height > 0) {
+            const ir = item.width / item.height;
+            const er = activeEntry.width / activeEntry.height;
+            const rel = Math.abs(ir - er) / Math.max(ir, er);
+            if (rel <= 0.2) score += 35;
+            else if ((ir > 1.25 && er < 0.8) || (ir < 0.8 && er > 1.25)) score -= 60;
+          }
+          if (item.duration > 0 && activeEntry.duration > 0) {
+            const dd = Math.abs(item.duration - activeEntry.duration);
+            if (dd <= 1.5) score += 45;
+            else if (dd > 3) score -= 30;
+          }
+          if (item.pageUrl && activeEntry.pageUrl && getOriginAndPath(item.pageUrl) === getOriginAndPath(activeEntry.pageUrl)) {
+            score += 40;
+          }
+          if (item.lastActiveFetchAt && now - item.lastActiveFetchAt <= 15000) {
+            score += 35;
+            score += Math.min(30, (item.fetchHitCount || 0) * 6);
+            score += Math.max(0, 20 - Math.floor((now - item.lastActiveFetchAt) / 1000));
+          }
+          if (tab.lastRouteChangeAt && (item.createdAt || 0) >= tab.lastRouteChangeAt - 1500) {
+            score += 20;
+          }
+          if (score > bestScore) {
+            bestScore = score;
+            bestItem = item;
+          }
+        }
+        if (bestItem && bestScore >= 40) {
+          bestItem.domMatched = true;
+          bestItem.domActive = true;
+          bestItem.domPlaying = Boolean(activeEntry.isPlaying);
+          bestItem.domVisibleRatio = Number(activeEntry.visibleRatio) || 1;
+          bestItem.domMatchKind = "active-stream";
+          if (activeEntry.poster && (!bestItem.poster || bestItem.posterSource === "page-meta")) {
+            bestItem.poster = activeEntry.poster;
+            bestItem.posterSource = "dom-video";
+          }
+          if (
+            activeEntry.title &&
+            (!bestItem.title ||
+              bestItem.title === "Untitled media" ||
+              bestItem.title === bestItem.fallbackTitle ||
+              bestItem.titleSource === "page-meta" ||
+              looksLikeOpaqueId(bestItem.title))
+          ) {
+            bestItem.title = activeEntry.title;
+            bestItem.titleSource = "dom-video";
+          }
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
   applyDomPosterMatch(tab, item) {
     if (!item || item.isRawSegment || item.kind === "audio" || item.kind === "subtitle") return false;
     const posters = tab.videoPosters || [];
-    if (!posters.length) return false;
+    const hint = tab.focusedHint;
+    const hintMatchesRoute =
+      hint && (!tab.pageMeta?.pageUrl || !hint.pageUrl || getOriginAndPath(hint.pageUrl) === getOriginAndPath(tab.pageMeta.pageUrl));
 
     const itemTokens = extractIdTokens(item.url);
     let match = null;
@@ -208,6 +329,26 @@ export class StateStore {
           matchKind = "token";
           break;
         }
+      }
+    }
+
+    // Pass 1.2: Focused SPA route hint match (Instagram/Facebook shortcode -> xpv_asset_id / URL in hydration JSON)
+    if (!match && hintMatchesRoute) {
+      const assetHit = Boolean(item.assetId && hint.assetIds?.includes(String(item.assetId)));
+      const urlHit = Boolean(hint.canonicalUrls?.includes(item.canonicalKey));
+      if (assetHit || urlHit) {
+        const activeEntry = pickPrimaryViewportEntry(posters);
+        match = {
+          poster: hint.poster || activeEntry?.poster || "",
+          title: hint.title || activeEntry?.title || "",
+          width: activeEntry?.width || 0,
+          height: activeEntry?.height || 0,
+          duration: activeEntry?.duration || 0,
+          visibleRatio: activeEntry?.visibleRatio || 1,
+          inViewport: true,
+          isPlaying: Boolean(activeEntry?.isPlaying),
+        };
+        matchKind = "focused-hint";
       }
     }
 
@@ -346,7 +487,76 @@ export class StateStore {
   upsertMediaItem(tabId, incoming) {
     const tab = this.getTabState(tabId);
     const canonical = incoming.canonicalKey || normalizeMediaUrl(incoming.url);
-    const id = incoming.id || `${tabId}:${canonical}`;
+    let id = incoming.id || `${tabId}:${canonical}`;
+    const incomingKind = incoming.kind || "video";
+    const incomingAudioOnly = Boolean(incoming.isAudioOnly);
+
+    // Collapse multiple adaptive Meta xpv_asset_id renditions into a single card keeping the best quality
+    if (
+      incoming.assetId &&
+      !incoming.forceTopLevel &&
+      !incoming.isRawSegment &&
+      (incomingKind === "video" || incomingKind === "audio")
+    ) {
+      for (const [eid, ex] of tab.items.entries()) {
+        if (
+          ex.assetId === incoming.assetId &&
+          ex.kind === incomingKind &&
+          Boolean(ex.isAudioOnly) === incomingAudioOnly &&
+          !ex.isRawSegment
+        ) {
+          id = eid;
+          const exScore = Number(ex.qualityScore) || 0;
+          const inScore = Number(incoming.qualityScore) || 0;
+          const exSigned = hasMetaCdnSignature(ex.url);
+          const inSigned = hasMetaCdnSignature(incoming.url);
+          const exNet = ex.source === "network";
+          const inNet = incoming.source === "network";
+          let upgrade = false;
+          if (!exSigned && inSigned) {
+            upgrade = true;
+          } else if (exSigned && !inSigned) {
+            upgrade = false;
+          } else {
+            upgrade =
+              inScore > exScore ||
+              (inScore === exScore && inNet && !exNet) ||
+              (inScore === exScore && inNet === exNet && (Number(incoming.height) || 0) > (Number(ex.height) || 0)) ||
+              (inScore === exScore &&
+                inNet === exNet &&
+                (Number(incoming.height) || 0) === (Number(ex.height) || 0) &&
+                (Number(incoming.sizeBytes) || 0) > (Number(ex.sizeBytes) || 0));
+          }
+          const merged = {
+            ...ex,
+            id: eid,
+            url: upgrade ? incoming.url : ex.url,
+            canonicalKey: upgrade ? canonical : ex.canonicalKey,
+            source: upgrade ? incoming.source || ex.source : ex.source,
+            ext: upgrade ? incoming.ext || ex.ext : ex.ext,
+            resolution: upgrade ? incoming.resolution || ex.resolution : ex.resolution || incoming.resolution,
+            codecLabel: upgrade ? incoming.codecHint || incoming.codecLabel || ex.codecLabel : ex.codecLabel || incoming.codecHint || incoming.codecLabel,
+            title: ex.title && ex.title !== ex.fallbackTitle ? ex.title : incoming.title || ex.title,
+            poster: ex.poster || incoming.poster || "",
+            qualityScore: Math.max(exScore, inScore),
+            width: Math.max(ex.width || 0, incoming.width || 0),
+            height: Math.max(ex.height || 0, incoming.height || 0),
+            sizeBytes: upgrade ? incoming.sizeBytes || ex.sizeBytes : Math.max(ex.sizeBytes || 0, incoming.sizeBytes || 0),
+            duration: incoming.duration || ex.duration || 0,
+            headers: upgrade ? { ...(ex.headers || {}), ...(incoming.headers || {}) } : ex.headers,
+            lastActiveFetchAt: incoming.source === "network" ? Date.now() : ex.lastActiveFetchAt || 0,
+            fetchHitCount: (ex.fetchHitCount || 1) + (incoming.source === "network" ? 1 : 0),
+            updatedAt: Date.now(),
+          };
+          tab.items.set(eid, merged);
+          this.reconcileActiveMatches(tab);
+          this.schedulePersistSession();
+          this.scheduleBroadcast();
+          this._notifyBadge(tabId);
+          return merged;
+        }
+      }
+    }
 
     // Skip if already represented as a child variant URL inside a parsed master playlist
     if (!incoming.forceTopLevel) {
@@ -358,7 +568,6 @@ export class StateStore {
           return existing;
         }
         if (existing.manifest?.variants?.some((v) => isSameHlsVariantPath(v.url, incoming.url))) {
-          // Still merge headers if richer
           if (incoming.headers && !existing.headersBare) {
             existing.headers = { ...existing.headers, ...incoming.headers };
           }
@@ -402,8 +611,11 @@ export class StateStore {
         width: incoming.width || existing.width || 0,
         height: incoming.height || existing.height || 0,
         resolution: incoming.resolution || existing.resolution || "",
-        codecLabel: incoming.codecLabel || existing.codecLabel || "",
+        codecLabel: incoming.codecLabel || incoming.codecHint || existing.codecLabel || "",
         assetId: incoming.assetId || existing.assetId || "",
+        qualityScore: Math.max(existing.qualityScore || 0, incoming.qualityScore || 0),
+        lastActiveFetchAt: incoming.source === "network" ? Date.now() : existing.lastActiveFetchAt || 0,
+        fetchHitCount: (existing.fetchHitCount || 1) + (incoming.source === "network" ? 1 : 0),
         isAudioOnly: Boolean(incoming.isAudioOnly ?? existing.isAudioOnly),
         isDrm: Boolean(existing.isDrm || incoming.isDrm),
         drmSchemes: [...new Set([...(existing.drmSchemes || []), ...(incoming.drmSchemes || [])])],
@@ -412,7 +624,7 @@ export class StateStore {
       if (incoming.manifest) merged.manifest = incoming.manifest;
       if (existing.manifest && !incoming.manifest) merged.manifest = existing.manifest;
       tab.items.set(id, merged);
-      this.applyDomPosterMatch(tab, merged);
+      this.reconcileActiveMatches(tab);
       this.schedulePersistSession();
       this.scheduleBroadcast();
       this._notifyBadge(tabId);
@@ -433,16 +645,25 @@ export class StateStore {
     }
 
     const allowPageMetaPoster = !incoming.poster && tab.items.size === 0 && Boolean(tab.pageMeta.poster);
+    const hasDifferentAssetHint = Boolean(
+      tab.focusedHint?.assetIds?.length && incoming.assetId && !tab.focusedHint.assetIds.includes(String(incoming.assetId))
+    );
+    const allowPageMetaTitle =
+      !incoming.title &&
+      Boolean(tab.pageMeta.title) &&
+      !hasDifferentAssetHint &&
+      (tab.items.size === 0 || !incoming.assetId || Boolean(tab.focusedHint?.assetIds?.includes(String(incoming.assetId))));
+
     const item = {
       id,
       tabId,
       canonicalKey: canonical,
       url: incoming.url,
-      kind: incoming.kind || "video",
+      kind: incomingKind,
       container: incoming.container || incoming.ext || "mp4",
       ext: incoming.ext || "mp4",
-      title: incoming.title || tab.pageMeta.title || incoming.fallbackTitle || deriveTitleFromUrl(incoming.url),
-      titleSource: incoming.title ? incoming.titleSource || "explicit" : tab.pageMeta.title ? "page-meta" : "fallback",
+      title: incoming.title || (allowPageMetaTitle ? tab.pageMeta.title : "") || incoming.fallbackTitle || deriveTitleFromUrl(incoming.url),
+      titleSource: incoming.title ? incoming.titleSource || "explicit" : allowPageMetaTitle ? "page-meta" : "fallback",
       fallbackTitle: incoming.fallbackTitle || deriveTitleFromUrl(incoming.url),
       poster: incoming.poster || (allowPageMetaPoster ? tab.pageMeta.poster : ""),
       posterSource: incoming.poster ? incoming.posterSource || "" : allowPageMetaPoster ? "page-meta" : "",
@@ -450,15 +671,18 @@ export class StateStore {
       domActive: Boolean(incoming.domActive),
       pageUrl: incoming.pageUrl || tab.pageMeta.pageUrl || "",
       assetId: incoming.assetId || "",
+      qualityScore: Number(incoming.qualityScore) || 0,
+      lastActiveFetchAt: incoming.source === "network" ? Date.now() : 0,
+      fetchHitCount: incoming.source === "network" ? 1 : 0,
       mimeType: incoming.mimeType || "",
       sizeBytes: incoming.sizeBytes || 0,
       duration: incoming.duration || 0,
       width: incoming.width || 0,
       height: incoming.height || 0,
       resolution: incoming.resolution || "",
-      codecLabel: incoming.codecLabel || "",
+      codecLabel: incoming.codecLabel || incoming.codecHint || "",
       isRawSegment: Boolean(incoming.isRawSegment),
-      isAudioOnly: Boolean(incoming.isAudioOnly),
+      isAudioOnly: incomingAudioOnly,
       isLive: Boolean(incoming.isLive),
       isEncrypted: Boolean(incoming.isEncrypted),
       isDrm: Boolean(incoming.isDrm),
@@ -473,7 +697,7 @@ export class StateStore {
     };
 
     tab.items.set(id, item);
-    this.applyDomPosterMatch(tab, item);
+    this.reconcileActiveMatches(tab);
     this.schedulePersistSession();
     this.scheduleBroadcast();
     this._notifyBadge(tabId);
@@ -624,7 +848,11 @@ export class StateStore {
   }
 
   buildSnapshot(activeTabId = null, extra = {}) {
-    const sortItems = (arr) =>
+    const tabObj = activeTabId !== null ? this.tabs.get(activeTabId) : null;
+    const curPageUrl = tabObj?.pageMeta?.pageUrl || "";
+    const curRouteKey = getOriginAndPath(curPageUrl);
+    const now = Date.now();
+    const sortItems = (arr, useRoutePriority = false) =>
       arr.sort((a, b) => {
         if (Boolean(b.domActive) !== Boolean(a.domActive)) return b.domActive ? 1 : -1;
         if (Boolean(b.domPlaying) !== Boolean(a.domPlaying)) return b.domPlaying ? 1 : -1;
@@ -632,6 +860,11 @@ export class StateStore {
           return (b.domVisibleRatio || 0) - (a.domVisibleRatio || 0);
         }
         if (Boolean(b.domMatched) !== Boolean(a.domMatched)) return b.domMatched ? 1 : -1;
+        if (useRoutePriority && curRouteKey) {
+          const aSame = Boolean(a.pageUrl && getOriginAndPath(a.pageUrl) === curRouteKey);
+          const bSame = Boolean(b.pageUrl && getOriginAndPath(b.pageUrl) === curRouteKey);
+          if (bSame !== aSame) return bSame ? 1 : -1;
+        }
         const rank = (it) => {
           if (it.kind === "hls-master" || it.kind === "dash-mpd") return 0;
           if (it.kind === "hls-media") return 1;
@@ -642,12 +875,14 @@ export class StateStore {
         };
         const dr = rank(a) - rank(b);
         if (dr !== 0) return dr;
+        const aRecent = Boolean(a.lastActiveFetchAt && now - a.lastActiveFetchAt <= 20000);
+        const bRecent = Boolean(b.lastActiveFetchAt && now - b.lastActiveFetchAt <= 20000);
+        if (bRecent !== aRecent) return bRecent ? 1 : -1;
         if ((b.height || 0) !== (a.height || 0)) return (b.height || 0) - (a.height || 0);
         return (b.updatedAt || 0) - (a.updatedAt || 0);
       });
 
-    const tabObj = activeTabId !== null ? this.tabs.get(activeTabId) : null;
-    const rawTabItems = tabObj ? sortItems([...tabObj.items.values()]) : [];
+    const rawTabItems = tabObj ? sortItems([...tabObj.items.values()], true) : [];
     const tabPairs = detectAudioVideoSiblings(rawTabItems);
     const tabItems = rawTabItems.map((it) => {
       const sib = tabPairs.get(it.id);
@@ -778,6 +1013,30 @@ function isSameHlsVariantPath(urlA, urlB) {
   } catch {
     return false;
   }
+}
+
+function getOriginAndPath(urlStr) {
+  if (!urlStr || typeof urlStr !== "string") return "";
+  try {
+    const u = new URL(urlStr);
+    return `${u.origin}${u.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return urlStr.split("?")[0].split("#")[0].replace(/\/+$/, "");
+  }
+}
+
+function pickPrimaryViewportEntry(entries = []) {
+  if (!Array.isArray(entries) || !entries.length) return null;
+  const focused = entries.find((e) => e.isFocused && e.inViewport);
+  if (focused) return focused;
+  const playing = entries
+    .filter((e) => e.isPlaying && e.inViewport)
+    .sort((a, b) => (b.visibleRatio || 0) - (a.visibleRatio || 0))[0];
+  if (playing) return playing;
+  const visible = entries
+    .filter((e) => (e.visibleRatio || 0) >= 0.35 || e.inViewport)
+    .sort((a, b) => (b.visibleRatio || 0) - (a.visibleRatio || 0))[0];
+  return visible || null;
 }
 
 function deriveTitleFromUrl(url) {

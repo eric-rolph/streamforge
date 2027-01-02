@@ -482,7 +482,7 @@ try {
   await opCdp.send("Runtime.enable");
   await opCdp.send("Log.enable");
   await new Promise((r) => setTimeout(r, 900));
-  assert.ok(await ev(opCdp, `document.body.textContent.includes('4.6.1')`), "Options diagnostics missing 4.6.1");
+  assert.ok(await ev(opCdp, `document.body.textContent.includes('4.6.2')`), "Options diagnostics missing 4.6.2");
   assertNoPageErrors(opCdp, "options.html");
   console.log("  PASS  8. Interactive UI Automation — popup, sidepanel, dashboard & options all passed with 0 errors");
 

@@ -339,7 +339,7 @@ try {
   await new Promise((r) => setTimeout(r, 350));
 
   const diag0 = await ev(popupCdp, `new Promise(r => chrome.runtime.sendMessage({ type: "sf:get-diagnostics" }, r))`);
-  assert.equal(diag0?.diagnostics?.version, "4.6.1", `Expected 4.6.1, got ${diag0?.diagnostics?.version}`);
+  assert.equal(diag0?.diagnostics?.version, "4.6.2", `Expected 4.6.2, got ${diag0?.diagnostics?.version}`);
 
   const pgTab = await (await fetch(`http://127.0.0.1:${dbgPort}/json/new?http://127.0.0.1:${serverPort}/page.html`, { method: "PUT" })).json();
   pageCdp = new CdpClient(pgTab.webSocketDebuggerUrl);

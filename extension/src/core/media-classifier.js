@@ -87,25 +87,112 @@ export function stripByteSliceParams(url) {
   }
 }
 
-export function decodeMetaEfgHint(url) {
-  const empty = { isAudio: false, resolutionHint: "", assetId: "" };
+export function hasMetaCdnSignature(url) {
   try {
-    const u = new URL(url);
+    const raw = String(url || "");
+    if (/amp%3b/i.test(raw)) return false;
+    const u = new URL(raw.replace(/&amp;/gi, "&"));
+    if (!/(^|\.)(cdninstagram\.com|fbcdn\.net)$/i.test(u.hostname)) return true;
+    return u.searchParams.has("oh") && u.searchParams.has("oe");
+  } catch {
+    return false;
+  }
+}
+
+export function formatFriendlyJobError(rawErr) {
+  const raw = String(rawErr || "").trim();
+  if (!raw) return "";
+  if (/HTTP\s*403\b/i.test(raw)) {
+    return "Access expired or blocked (403). Reload the page and try again.";
+  }
+  if (/HTTP\s*404\b/i.test(raw)) {
+    return "Media link not found (404). Reload the page to refresh links.";
+  }
+  if (/HTTP\s*429\b/i.test(raw)) {
+    return "Site rate-limited the request (429). Wait a moment and retry.";
+  }
+  if (/HTTP\s*401\b/i.test(raw)) {
+    return "Sign-in required for this stream (401).";
+  }
+  if (/HTTP\s*5\d\d\b/i.test(raw)) {
+    return "Media server error. Try again shortly.";
+  }
+  if (/Failed to fetch|NetworkError/i.test(raw)) {
+    return "Network request failed. Check your connection or reload the page.";
+  }
+  return raw.length > 140 ? `${raw.slice(0, 137)}...` : raw;
+}
+
+export function stripFolderPrefix(pathStr) {
+  const s = String(pathStr || "");
+  const slash = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
+  return slash >= 0 && slash < s.length - 1 ? s.slice(slash + 1) : s;
+}
+
+export function decodeMetaEfgHint(url) {
+  const empty = { isAudio: false, resolutionHint: "", assetId: "", qualityScore: 0, codecHint: "" };
+  try {
+    const cleaned = String(url || "")
+      .replace(/&#x0*26;/gi, "&")
+      .replace(/&#0*38;/gi, "&")
+      .replace(/&amp;/gi, "&");
+    const u = new URL(cleaned);
+    const qpAssetId = u.searchParams.get("xpv_asset_id") || "";
     const raw = u.searchParams.get("efg");
-    if (!raw || raw.length > 2048) return empty;
+    if (!raw || raw.length > 2048) {
+      return qpAssetId ? { ...empty, assetId: String(qpAssetId) } : empty;
+    }
     const norm = raw.replace(/-/g, "+").replace(/_/g, "/");
     const padded = norm + "=".repeat((4 - (norm.length % 4)) % 4);
     const decoded = atob(padded);
     const json = JSON.parse(decoded);
     const tag = String(json?.vencode_tag || json?.encode_tag || "");
+    const bitrate = Number(json?.bitrate) || 0;
     const isAudio = /audio|heaac|aac_vbr/i.test(tag);
     let resolutionHint = "";
+    let qualityScore = 0;
+    let codecHint = "";
     if (!isAudio && tag) {
+      if (/avc|h264|x264/i.test(tag)) codecHint = "H.264";
+      else if (/hevc|hvc1|h265/i.test(tag)) codecHint = "HEVC";
+      else if (/vp9|vp09/i.test(tag)) codecHint = "VP9";
+      else if (/av01|av1/i.test(tag)) codecHint = "AV1";
+
       const m = /(?:^|[_.-])(2160|1440|1080|720|540|480|360|240)p?(?:$|[_.-])/i.exec(tag);
-      if (m) resolutionHint = m[1] === "2160" ? "4K" : `${m[1]}p`;
+      const widthTag = /\.(\d{3,4})\./.exec(tag);
+      const widthVal = widthTag ? parseInt(widthTag[1], 10) || 0 : 0;
+      const baselineMatch = /dash_baseline_(\d+)/i.exec(tag);
+      const bitrateBonus = bitrate > 0 ? Math.min(99, Math.round(bitrate / 40000)) : 0;
+
+      if (m) {
+        const h = parseInt(m[1], 10) || 0;
+        resolutionHint = h === 2160 ? "4K" : `${h}p`;
+        qualityScore = h * 100 + (codecHint === "H.264" ? 50 : 0) + bitrateBonus;
+      } else if (widthVal >= 1800) {
+        resolutionHint = "1080p";
+        qualityScore = 108000 + bitrateBonus;
+      } else if (widthVal >= 1200) {
+        resolutionHint = "720p";
+        qualityScore = 72000 + bitrateBonus;
+      } else if (widthVal >= 700) {
+        resolutionHint = "480p";
+        qualityScore = 48000 + bitrateBonus;
+      } else if (baselineMatch) {
+        const tier = parseInt(baselineMatch[1], 10) || 9;
+        qualityScore = Math.max(1000, (10 - Math.min(9, tier)) * 10000) + bitrateBonus;
+      } else if (/hd|high/i.test(tag)) {
+        qualityScore = 50000 + bitrateBonus;
+      } else if (/progressive/i.test(tag)) {
+        qualityScore = 30000 + bitrateBonus;
+      } else {
+        qualityScore = 10000 + bitrateBonus;
+      }
     }
-    const assetId = json?.xpv_asset_id !== undefined && json?.xpv_asset_id !== null ? String(json.xpv_asset_id) : "";
-    return { isAudio, resolutionHint, assetId };
+    const assetId =
+      json?.xpv_asset_id !== undefined && json?.xpv_asset_id !== null
+        ? String(json.xpv_asset_id)
+        : String(qpAssetId || "");
+    return { isAudio, resolutionHint, assetId, qualityScore, codecHint };
   } catch {
     return empty;
   }
@@ -150,6 +237,8 @@ export function classifyRequest({
     wasByteSliced,
     resolutionHint: efgHint.resolutionHint || "",
     assetId: efgHint.assetId || "",
+    qualityScore: efgHint.qualityScore || 0,
+    codecHint: efgHint.codecHint || "",
   };
 
   if (!url || !/^https?:/i.test(url)) {
@@ -370,13 +459,25 @@ export function parseCodecString(codecStr) {
 export function resolutionLabel(width, height) {
   const h = Number(height) || 0;
   const w = Number(width) || 0;
+  if (w > 0 && h > 0) {
+    const shortSide = Math.min(w, h);
+    const longSide = Math.max(w, h);
+    if (shortSide >= 2000 || longSide >= 3600) return "4K";
+    if (shortSide >= 1350 || longSide >= 2400) return "1440p";
+    if (shortSide >= 1000 || longSide >= 1800) return "1080p";
+    if (shortSide >= 680 || longSide >= 1200) return "720p";
+    if (shortSide >= 460) return "480p";
+    if (shortSide >= 320) return "360p";
+    if (shortSide >= 220) return "240p";
+    return `${shortSide}p`;
+  }
   const dim = h || (w ? Math.round((w * 9) / 16) : 0);
   if (dim >= 2000 || w >= 3600) return "4K";
   if (dim >= 1350 || w >= 2400) return "1440p";
   if (dim >= 1000 || w >= 1800) return "1080p";
   if (dim >= 680 || w >= 1200) return "720p";
   if (dim >= 460) return "480p";
-  if (dim >= 340) return "360p";
+  if (dim >= 320) return "360p";
   if (dim >= 220) return "240p";
   if (dim > 0) return `${dim}p`;
   return "";

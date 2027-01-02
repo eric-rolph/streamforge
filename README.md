@@ -4,12 +4,14 @@
 
 Chrome Manifest V3 extension for detecting, previewing, trimming, and downloading non-DRM web video, audio, subtitles, and images. Processing runs inside Chrome using pure JavaScript and a bundled copy of FFmpeg WebAssembly, with no accounts, watermarks, cooldowns, or telemetry.
 
+**[Install from Chrome Web Store](https://chromewebstore.google.com/detail/acaaefdffmhdgdkaplelmbfdadaoahnk)** · [Website](https://ericrolph.com/streamforge.html) · [Support & FAQ](SUPPORT.md)
+
 Current version: **4.6.1** (GPL-2.0-or-later)
 
 ## Links
 
+- Chrome Web Store: https://chromewebstore.google.com/detail/acaaefdffmhdgdkaplelmbfdadaoahnk
 - Homepage: https://ericrolph.com/streamforge.html
-- Chrome Web Store: Pending review
 - Support and FAQ: [SUPPORT.md](SUPPORT.md)
 - Issues: https://github.com/eric-rolph/streamforge/issues
 - Privacy policy: https://streamforge-privacy.pages.dev/privacy.html (mirror: https://eric-rolph.github.io/streamforge-privacy/privacy.html)
@@ -39,11 +41,15 @@ Current version: **4.6.1** (GPL-2.0-or-later)
 | --- |
 | ![Settings](release/cws-assets/screenshot-5-settings-1280x800.png) |
 
-## Install unpacked in Chrome
+## Install
+
+1. **[Add StreamForge from the Chrome Web Store](https://chromewebstore.google.com/detail/acaaefdffmhdgdkaplelmbfdadaoahnk)**.
+2. Play a non-DRM video, then open the popup, Side Panel, or full-tab dashboard.
+
+### Load unpacked (development)
 
 1. Open `chrome://extensions` and turn on **Developer mode**.
 2. Click **Load unpacked** and choose `extension/` from this repository.
-3. Play a non-DRM video, then open the popup, Side Panel, or full-tab dashboard.
 
 ## Optional desktop FFmpeg companion (Windows)
 

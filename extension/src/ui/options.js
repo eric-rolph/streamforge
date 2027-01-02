@@ -116,7 +116,7 @@ function render() {
   const extId = chrome.runtime?.id || "<YOUR_EXTENSION_ID>";
   const installCmd = `.\\companion\\install-windows.ps1 -ExtensionId ${extId}`;
   const tokens = ["{title}", "{domain}", "{resolution}", "{codec}", "{date}", "{time}", "{ext}"];
-  const version = diagnostics?.version || "4.6.1";
+  const version = diagnostics?.version || "4.6.2";
 
   root.replaceChildren(
     h("header", { class: "options-header" }, [

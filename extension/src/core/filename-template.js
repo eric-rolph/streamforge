@@ -9,6 +9,21 @@ const RESERVED_NAMES = new Set([
   "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ]);
 
+export function cleanSocialTitle(value) {
+  let s = String(value ?? "");
+  try {
+    s = s.normalize("NFKC");
+  } catch {
+    // ignore
+  }
+  return s
+    .replace(/\s+on\s+(?:Instagram|X|Twitter|TikTok|Facebook|Reddit|Threads):\s*["“”]?/gi, " - ")
+    .replace(/["“”]/g, "")
+    .replace(/\s*-\s*$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export function sanitizeSegment(value, fallback = "media") {
   let s = String(value ?? "")
     .replace(/[\x00-\x1f\x7f]/g, "")
@@ -59,7 +74,7 @@ export function renderFilename(template, meta = {}) {
 
   const ext = String(meta.ext || "mp4").replace(/^\./, "").toLowerCase();
   const tokens = {
-    title: sanitizeSegment(meta.title || "video", "video").slice(0, 96),
+    title: sanitizeSegment(cleanSocialTitle(meta.title || "video"), "video").slice(0, 96),
     domain: sanitizeSegment(domain || "web", "web"),
     resolution: sanitizeSegment(meta.resolution || (meta.height ? `${meta.height}p` : ""), ""),
     height: meta.height ? String(meta.height) : "",

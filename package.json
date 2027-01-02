@@ -1,6 +1,6 @@
 {
   "name": "streamforge-extension",
-  "version": "4.6.1",
+  "version": "4.6.2",
   "description": "Free, open-source Chrome MV3 media studio, pure-JS H.264/HEVC HLS/DASH remuxer, Range Turbo, trimmer, live DVR, and optional GPU FFmpeg companion.",
   "type": "module",
   "private": true,

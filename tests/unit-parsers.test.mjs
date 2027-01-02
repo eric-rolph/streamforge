@@ -5,7 +5,7 @@ import { sequenceToIv, parseHexIv } from "../extension/src/core/aes-decrypt.js";
 import { buildCurlCommand, buildFfmpegCommand, buildYtDlpCommand } from "../extension/src/core/cli-exporter.js";
 import { parseDashManifest, parseIsoDuration } from "../extension/src/core/dash-parser.js";
 import { getRestrictionReason, isRestrictedPlatformUrl } from "../extension/src/core/cws-policy.js";
-import { renderFilename, sanitizeSegment } from "../extension/src/core/filename-template.js";
+import { cleanSocialTitle, renderFilename, sanitizeSegment } from "../extension/src/core/filename-template.js";
 import { parseHlsManifest } from "../extension/src/core/hls-parser.js";
 import {
   classifyRequest,
@@ -13,12 +13,15 @@ import {
   detectAudioVideoSiblings,
   formatBytes,
   formatDuration,
+  formatFriendlyJobError,
+  hasMetaCdnSignature,
   normalizeMediaUrl,
   parseCodecString,
   parsePastedInput,
   parseTimecodeToSeconds,
   resolutionLabel,
   stripByteSliceParams,
+  stripFolderPrefix,
 } from "../extension/src/core/media-classifier.js";
 import { trimSegmentList } from "../extension/src/core/fmp4-muxer.js";
 import {
@@ -514,5 +517,197 @@ audio.m3u8`;
     for (const edHost of ["players.brightcove.net", "skyfire.vimeocdn.com", "cdn.jwplayer.com"]) {
       assert.equal(classifyRequest({ url: `https://${edHost}/clip/master.m3u8` }).isNoise, false, edHost);
     }
+  });
+
+  it("uses a fixed <=3 <video> pool when scrolling across 100 thumbnail items", async () => {
+    const prevDoc = globalThis.document;
+    const prevIO = globalThis.IntersectionObserver;
+    const createdVideos = [];
+    globalThis.IntersectionObserver = undefined;
+    globalThis.document = {
+      hidden: false,
+      addEventListener() {},
+      removeEventListener() {},
+      createElement(tag) {
+        assert.equal(tag, "video");
+        const v = {
+          className: "",
+          dataset: {},
+          muted: false,
+          defaultMuted: false,
+          loop: false,
+          playsInline: false,
+          preload: "none",
+          disablePictureInPicture: false,
+          paused: true,
+          readyState: 0,
+          isConnected: true,
+          parentElement: null,
+          classList: {
+            add() {},
+            remove() {},
+          },
+          _attrs: new Map(),
+          setAttribute(k, val) {
+            this._attrs.set(k, String(val));
+          },
+          removeAttribute(k) {
+            this._attrs.delete(k);
+            if (k === "src") this.src = "";
+          },
+          _src: "",
+          get src() {
+            return this._src;
+          },
+          set src(val) {
+            this._src = val;
+            if (val) this._attrs.set("src", val);
+            else this._attrs.delete("src");
+          },
+          addEventListener() {},
+          removeEventListener() {},
+          remove() {
+            this.parentElement = null;
+          },
+          pause() {
+            this.paused = true;
+          },
+          play() {
+            this.paused = false;
+            return Promise.resolve();
+          },
+          load() {},
+        };
+        createdVideos.push(v);
+        return v;
+      },
+    };
+    try {
+      const { ThumbPlayerManager } = await import("../extension/src/ui/thumb-player.js");
+      const mgr = new ThumbPlayerManager({ maxConcurrent: 3, sendMsg: async () => ({ ok: false }) });
+      const all = Array.from({ length: 100 }, (_, i) => ({
+        id: `vid_${i}`,
+        url: `https://cdn.example.org/clip_${i}.mp4`,
+        kind: "video",
+        isDrm: false,
+        isRawSegment: false,
+        isAudioOnly: false,
+      }));
+      const makeContainer = (id) => ({
+        dataset: { thumbId: id },
+        isConnected: true,
+        querySelector() {
+          return null;
+        },
+        insertBefore(node) {
+          node.parentElement = this;
+        },
+        appendChild(node) {
+          node.parentElement = this;
+        },
+      });
+      for (const it of all) {
+        mgr.items.set(it.id, it);
+        mgr.containers.set(it.id, makeContainer(it.id));
+      }
+
+      const countWithSrc = () => createdVideos.filter((v) => Boolean(v.src)).length;
+      let peakSessions = 0;
+      let peakWithSrc = 0;
+
+      for (let start = 0; start <= 95; start += 5) {
+        mgr.visibleIds = new Set(all.slice(start, start + 5).map((it) => it.id));
+        mgr._reconcile();
+        peakSessions = Math.max(peakSessions, mgr.sessions.size);
+        peakWithSrc = Math.max(peakWithSrc, countWithSrc());
+        assert.ok(createdVideos.length <= 3, `Created too many <video> elements: ${createdVideos.length}`);
+        assert.ok(mgr.sessions.size <= 3, `Exceeded session cap: ${mgr.sessions.size}`);
+        assert.ok(countWithSrc() <= 3, `Exceeded live <video src> cap: ${countWithSrc()}`);
+      }
+      assert.equal(createdVideos.length, 3, `Expected fixed pool of 3 <video> elements, got ${createdVideos.length}`);
+      assert.equal(peakSessions, 3);
+      assert.equal(peakWithSrc, 3);
+
+      mgr.pauseAll();
+      assert.equal(mgr.sessions.size, 0, `pauseAll should release all sessions, got ${mgr.sessions.size}`);
+      assert.equal(countWithSrc(), 0, `pauseAll should clear all <video src>, got ${countWithSrc()}`);
+
+      mgr.destroy();
+      assert.equal(mgr.sessions.size, 0);
+      assert.equal(countWithSrc(), 0);
+    } finally {
+      globalThis.document = prevDoc;
+      globalThis.IntersectionObserver = prevIO;
+    }
+  });
+});
+
+describe("P0/P1 Meta HTML-entity, signed URL precedence, portrait resolution & Queue error helpers", () => {
+  it("decodes &amp;efg= and ranks dash_baseline_1 / higher bitrate above dash_baseline_3", () => {
+    const efg1 = Buffer.from(JSON.stringify({
+      vencode_tag: "ig-xpvds.clips.igwww-C3.dash_baseline_1_v1",
+      xpv_asset_id: 4786636771568055,
+      bitrate: 1541721,
+    })).toString("base64url");
+    const efg3 = Buffer.from(JSON.stringify({
+      vencode_tag: "ig-xpvds.clips.igwww-C3.dash_baseline_3_v1",
+      xpv_asset_id: 4786636771568055,
+      bitrate: 387005,
+    })).toString("base64url");
+    const efgProg = Buffer.from(JSON.stringify({
+      vencode_tag: "xpv_progressive.INSTAGRAM.CLIPS.C3.1276.dash_baseline_1_v1",
+      xpv_asset_id: 4786636771568055,
+    })).toString("base64url");
+
+    const h1 = decodeMetaEfgHint(`https://scontent-den2-1.cdninstagram.com/o1/v/t2/f2/m86/a.mp4?_nc_cat=102&amp;efg=${efg1}&amp;oh=abc&amp;oe=123`);
+    const h3 = decodeMetaEfgHint(`https://scontent-den2-1.cdninstagram.com/o1/v/t2/f2/m86/b.mp4?_nc_cat=102&amp;efg=${efg3}`);
+    const hp = decodeMetaEfgHint(`https://scontent-den2-1.cdninstagram.com/o1/v/t2/f2/m86/c.mp4?efg=${efgProg}&oh=abc&oe=123`);
+
+    assert.equal(h1.assetId, "4786636771568055");
+    assert.equal(h3.assetId, "4786636771568055");
+    assert.ok(h1.qualityScore > h3.qualityScore, `Expected baseline_1 (${h1.qualityScore}) > baseline_3 (${h3.qualityScore})`);
+    assert.equal(hp.resolutionHint, "720p");
+  });
+
+  it("detects signed vs unsigned Meta CDN URLs and keeps non-Meta URLs valid", () => {
+    assert.equal(hasMetaCdnSignature("https://example.com/video.mp4"), true);
+    assert.equal(hasMetaCdnSignature("https://i.imgur.com/RysogrY_lq.mp4"), true);
+    assert.equal(hasMetaCdnSignature("https://scontent-den2-1.cdninstagram.com/o1/v/t2/f2/m86/a.mp4?efg=abc"), false);
+    assert.equal(hasMetaCdnSignature("https://scontent-den2-1.cdninstagram.com/o1/v/t2/f2/m86/a.mp4?efg=abc&amp%3Boh=1&amp%3Boe=2"), false);
+    assert.equal(hasMetaCdnSignature("https://scontent-den2-1.cdninstagram.com/o1/v/t2/f2/m86/a.mp4?efg=abc&oh=00_abc&oe=6B3A8F07"), true);
+    assert.equal(hasMetaCdnSignature("https://video.xx.fbcdn.net/v/t42/clip.mp4?oh=sig&oe=exp"), true);
+  });
+
+  it("labels portrait and landscape resolutions accurately", () => {
+    assert.equal(resolutionLabel(330, 588), "360p");
+    assert.equal(resolutionLabel(1080, 1920), "1080p");
+    assert.equal(resolutionLabel(1920, 1080), "1080p");
+    assert.equal(resolutionLabel(1276, 718), "720p");
+    assert.equal(resolutionLabel(720, 1280), "720p");
+    assert.equal(resolutionLabel(640, 480), "480p");
+  });
+
+  it("humanizes Queue HTTP errors and strips folder prefix cleanly", () => {
+    assert.match(formatFriendlyJobError("HTTP 403 for https://scontent.cdninstagram.com/long-url"), /403/);
+    assert.match(formatFriendlyJobError("HTTP 404 for https://example.com/x.mp4"), /404/);
+    assert.match(formatFriendlyJobError("HTTP 429 Too Many Requests"), /429/);
+    assert.match(formatFriendlyJobError("Failed to fetch"), /Network request failed/);
+    assert.equal(stripFolderPrefix("StreamForge/Goldens-are-oranges-of-dogs [480p].mp4"), "Goldens-are-oranges-of-dogs [480p].mp4");
+    assert.equal(stripFolderPrefix("clip.mp4"), "clip.mp4");
+  });
+
+  it("normalizes NFKC Unicode script fonts and strips social quote boilerplate in filenames", () => {
+    const cleaned = sanitizeSegment(cleanSocialTitle('𝓛𝓲𝓸𝓻𝓪 ౨ৎ on Instagram: "Wanna make a video?"'));
+    assert.ok(cleaned.startsWith("Liora"), `Expected NFKC 'Liora', got: ${cleaned}`);
+    assert.ok(!cleaned.includes("_ _"), `Should not contain '_ _' quote artifacts, got: ${cleaned}`);
+    assert.ok(!cleaned.includes("on Instagram"), `Should strip 'on Instagram:' boilerplate, got: ${cleaned}`);
+    const out = renderFilename("{title} [{resolution}].{ext}", {
+      title: '𝓛𝓲𝓸𝓻𝓪 ౨ৎ on Instagram: "Wanna make a video?"',
+      resolution: "1080p",
+      ext: "mp4",
+      folder: "StreamForge",
+    });
+    assert.ok(out.startsWith("StreamForge/Liora"), `Got: ${out}`);
+    assert.ok(!out.includes('"'), `Got: ${out}`);
   });
 });

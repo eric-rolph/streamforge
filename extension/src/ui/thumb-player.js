@@ -155,10 +155,14 @@ export class ThumbPlayerManager {
     this.maxConcurrent = Math.max(1, maxConcurrent);
     this.sendMsg = sendMsg;
     this.fileAccessAllowed = Boolean(fileAccessAllowed);
-    this.videos = new Map(); // itemId -> HTMLVideoElement
+    this.containers = new Map(); // itemId -> HTMLElement (wrapper div with data-thumb-id)
+    this.videos = new Map(); // itemId -> HTMLVideoElement (ONLY active sessions, size <= maxConcurrent)
+    this.freeVideos = []; // Recycled <video> pool
+    this._totalVideosCreated = 0;
     this.items = new Map(); // itemId -> item
     this.progressEls = new Map(); // itemId -> HTMLElement (.thumb-progress-fill)
     this.sessions = new Map(); // itemId -> session state
+    this.failedIds = new Set(); // itemIds that permanently errored
     this.visibleIds = new Set();
     this.suppressedIds = new Set();
     this.hoveredId = null;
@@ -202,14 +206,22 @@ export class ThumbPlayerManager {
     }
   }
 
-  getOrCreateVideo(item) {
-    this.items.set(item.id, item);
-    let video = this.videos.get(item.id);
+  _acquireVideo(itemId) {
+    let video = this.videos.get(itemId);
     if (video) return video;
 
-    video = document.createElement("video");
+    if (this.freeVideos.length > 0) {
+      video = this.freeVideos.pop();
+    } else if (this._totalVideosCreated < this.maxConcurrent) {
+      video = document.createElement("video");
+      this._totalVideosCreated++;
+    } else {
+      return null;
+    }
+
     video.className = "thumb-video";
-    video.dataset.thumbId = item.id;
+    video.classList.remove("is-playing");
+    video.dataset.thumbId = itemId;
     video.muted = true;
     video.defaultMuted = true;
     video.loop = true;
@@ -220,36 +232,16 @@ export class ThumbPlayerManager {
     video.setAttribute("playsinline", "");
     video.setAttribute("loop", "");
     video.setAttribute("aria-hidden", "true");
-
-    let lastProgressTs = 0;
-    video.addEventListener("loadeddata", () => {
-      if (video.videoWidth > 0) video.classList.add("is-playing");
-    });
-    video.addEventListener("playing", () => {
-      if (video.videoWidth > 0) video.classList.add("is-playing");
-    });
-    video.addEventListener("timeupdate", () => {
-      const now = Date.now();
-      if (now - lastProgressTs < 250) return;
-      lastProgressTs = now;
-      const fill = this.progressEls.get(item.id);
-      if (!fill) return;
-      const sess = this.sessions.get(item.id);
-      const totalDur = sess?.totalDuration || (Number.isFinite(video.duration) && video.duration > 0 ? video.duration : item.duration || 0);
-      if (totalDur > 0) {
-        const pct = Math.max(0, Math.min(100, (video.currentTime / totalDur) * 100));
-        fill.style.width = `${pct.toFixed(1)}%`;
-      }
-    });
-    video.addEventListener("ended", () => {
-      const sess = this.sessions.get(item.id);
-      if (sess?.evicted && sess.active && !this.docHidden) {
-        this._resetAndRestartSession(item.id);
-      }
-    });
-
-    this.videos.set(item.id, video);
+    this.videos.set(itemId, video);
     return video;
+  }
+
+  _mountVideoIntoContainer(video, container) {
+    if (!container || !video) return;
+    if (video.parentElement === container) return;
+    const progressEl = container.querySelector?.(".thumb-progress");
+    if (progressEl) container.insertBefore(video, progressEl);
+    else container.appendChild(video);
   }
 
   setHovered(itemId) {
@@ -270,14 +262,15 @@ export class ThumbPlayerManager {
       this.items.set(it.id, it);
     }
 
-    // Remove sessions/elements for items no longer in the list
-    for (const id of [...this.videos.keys()]) {
+    // Drop state/sessions for items no longer in the list
+    for (const id of [...this.items.keys()]) {
       if (!activeIds.has(id)) {
         this._stopSession(id, true);
-        this.videos.delete(id);
         this.items.delete(id);
+        this.containers.delete(id);
         this.progressEls.delete(id);
         this.visibleIds.delete(id);
+        this.failedIds.delete(id);
       }
     }
 
@@ -286,14 +279,23 @@ export class ThumbPlayerManager {
       return;
     }
 
-    // Refresh progress-bar references
+    // Refresh lightweight container & progress-bar references (NO <video> elements queried eagerly)
+    this.containers.clear();
     this.progressEls.clear();
     if (scrollRoot) {
-      for (const v of scrollRoot.querySelectorAll("video.thumb-video[data-thumb-id]")) {
-        const id = v.dataset.thumbId;
-        const fill = v.parentElement?.querySelector(".thumb-progress-fill");
+      for (const el of scrollRoot.querySelectorAll("[data-thumb-id]:not(video)")) {
+        const id = el.dataset?.thumbId;
+        if (!id || !activeIds.has(id)) continue;
+        this.containers.set(id, el);
+        const fill = el.querySelector?.(".thumb-progress-fill");
         if (fill) this.progressEls.set(id, fill);
       }
+    }
+
+    // Re-mount any still-active session's <video> into its refreshed container node
+    for (const [id, video] of this.videos.entries()) {
+      const container = this.containers.get(id);
+      if (container) this._mountVideoIntoContainer(video, container);
     }
 
     // Rebuild IntersectionObserver only if scroll container changed
@@ -326,14 +328,13 @@ export class ThumbPlayerManager {
 
     if (this.observer) {
       this.observer.disconnect();
-      for (const id of activeIds) {
-        const v = this.videos.get(id);
-        if (v && v.isConnected) {
-          this.observer.observe(v);
-          // Seed immediate visibility for initial frame before async IO tick
+      this.visibleIds.clear();
+      for (const [id, el] of this.containers.entries()) {
+        if (el && el.isConnected) {
+          this.observer.observe(el);
           if (scrollRoot) {
             const sr = scrollRoot.getBoundingClientRect();
-            const vr = v.getBoundingClientRect();
+            const vr = el.getBoundingClientRect();
             if (vr.height > 0 && vr.bottom > sr.top && vr.top < sr.bottom) {
               this.visibleIds.add(id);
             }
@@ -349,7 +350,7 @@ export class ThumbPlayerManager {
 
   pauseAll() {
     for (const id of [...this.sessions.keys()]) {
-      this._pauseSession(id);
+      this._stopSession(id, true);
     }
   }
 
@@ -363,9 +364,13 @@ export class ThumbPlayerManager {
       this._stopSession(id, true);
     }
     this.videos.clear();
+    this.freeVideos.length = 0;
+    this._totalVideosCreated = 0;
+    this.containers.clear();
     this.items.clear();
     this.progressEls.clear();
     this.visibleIds.clear();
+    this.failedIds.clear();
   }
 
   _reconcile() {
@@ -376,10 +381,10 @@ export class ThumbPlayerManager {
 
     const candidates = [];
     for (const id of this.visibleIds) {
-      if (this.suppressedIds.has(id)) continue;
+      if (this.suppressedIds.has(id) || this.failedIds.has(id)) continue;
       const item = this.items.get(id);
-      const video = this.videos.get(id);
-      if (!item || !video || !video.isConnected) continue;
+      const container = this.containers.get(id);
+      if (!item || !container || !container.isConnected) continue;
       candidates.push(id);
     }
 
@@ -403,33 +408,17 @@ export class ThumbPlayerManager {
 
     const allowed = new Set(candidates.slice(0, this.maxConcurrent));
 
-    // Pause sessions that fell out of active slots
+    // Stop and recycle sessions NOT in allowed BEFORE acquiring new pooled videos
     for (const id of [...this.sessions.keys()]) {
-      if (!allowed.has(id)) this._pauseSession(id);
+      if (!allowed.has(id)) this._stopSession(id, true);
     }
-    // Start or resume allowed sessions
+    // Start or resume allowed sessions using the fixed-size <video> pool
     for (const id of allowed) {
       this._ensurePlaying(id);
     }
   }
 
-  _pauseSession(itemId) {
-    const sess = this.sessions.get(itemId);
-    const video = this.videos.get(itemId);
-    if (video) {
-      try { video.pause(); } catch { /* ignore */ }
-    }
-    if (sess) {
-      sess.active = false;
-      if (sess.wake) {
-        const w = sess.wake;
-        sess.wake = null;
-        w();
-      }
-    }
-  }
-
-  _stopSession(itemId, removeSrc = false) {
+  _stopSession(itemId, releaseVideo = true) {
     const sess = this.sessions.get(itemId);
     this.sessions.delete(itemId);
     if (sess) {
@@ -447,34 +436,39 @@ export class ThumbPlayerManager {
       }
     }
     const video = this.videos.get(itemId);
-    if (video && removeSrc) {
+    if (video && releaseVideo) {
+      this.videos.delete(itemId);
       try {
         video.pause();
         video.classList.remove("is-playing");
         video.removeAttribute("src");
         video.load();
+        video.remove();
+        delete video.dataset.thumbId;
       } catch { /* ignore */ }
+      if (!this.freeVideos.includes(video)) this.freeVideos.push(video);
     }
   }
 
   _resetAndRestartSession(itemId) {
     this._stopSession(itemId, true);
-    if (this.enabled && !this.docHidden && this.visibleIds.has(itemId) && !this.suppressedIds.has(itemId)) {
+    if (this.enabled && !this.docHidden && this.visibleIds.has(itemId) && !this.suppressedIds.has(itemId) && !this.failedIds.has(itemId)) {
       this._ensurePlaying(itemId);
     }
   }
 
   _ensurePlaying(itemId) {
     const item = this.items.get(itemId);
-    const video = this.videos.get(itemId);
-    if (!item || !video) return;
+    const container = this.containers.get(itemId);
+    if (!item || !container || this.failedIds.has(itemId)) return;
 
     const existing = this.sessions.get(itemId);
     if (existing) {
-      if (existing.failed) return;
       existing.active = true;
-      if (video.paused && video.readyState >= 1) {
-        video.play().catch(() => {});
+      const vid = this.videos.get(itemId);
+      if (vid) {
+        this._mountVideoIntoContainer(vid, container);
+        if (vid.paused && vid.readyState >= 1) vid.play().catch(() => {});
       }
       if (existing.wake) {
         const w = existing.wake;
@@ -483,6 +477,10 @@ export class ThumbPlayerManager {
       }
       return;
     }
+
+    const video = this._acquireVideo(itemId);
+    if (!video) return;
+    this._mountVideoIntoContainer(video, container);
 
     const sess = {
       active: true,
@@ -499,6 +497,33 @@ export class ThumbPlayerManager {
     };
     this.sessions.set(itemId, sess);
 
+    let lastProgressTs = 0;
+    const sig = sess.abort.signal;
+    video.addEventListener("loadeddata", () => {
+      if (!sess.stopped && video.videoWidth > 0) video.classList.add("is-playing");
+    }, { signal: sig });
+    video.addEventListener("playing", () => {
+      if (!sess.stopped && video.videoWidth > 0) video.classList.add("is-playing");
+    }, { signal: sig });
+    video.addEventListener("timeupdate", () => {
+      if (sess.stopped) return;
+      const now = Date.now();
+      if (now - lastProgressTs < 250) return;
+      lastProgressTs = now;
+      const fill = this.progressEls.get(itemId);
+      if (!fill) return;
+      const totalDur = sess.totalDuration || (Number.isFinite(video.duration) && video.duration > 0 ? video.duration : item.duration || 0);
+      if (totalDur > 0) {
+        const pct = Math.max(0, Math.min(100, (video.currentTime / totalDur) * 100));
+        fill.style.width = `${pct.toFixed(1)}%`;
+      }
+    }, { signal: sig });
+    video.addEventListener("ended", () => {
+      if (sess.evicted && sess.active && !this.docHidden && !sess.stopped) {
+        this._resetAndRestartSession(itemId);
+      }
+    }, { signal: sig });
+
     if (this.fileAccessAllowed && item.localFileUrl) {
       sess.usingLocal = true;
       video.addEventListener(
@@ -511,10 +536,11 @@ export class ThumbPlayerManager {
           if (item.url) {
             this._startRemotePlayback(item, video, sess);
           } else {
-            sess.failed = true;
+            this.failedIds.add(itemId);
+            this._stopSession(itemId, true);
           }
         },
-        { once: true, signal: sess.abort.signal }
+        { once: true, signal: sig }
       );
       video.src = item.localFileUrl;
       video.preload = "auto";
@@ -527,10 +553,20 @@ export class ThumbPlayerManager {
 
   _startRemotePlayback(item, video, sess) {
     if (!item.url) {
-      sess.failed = true;
+      this.failedIds.add(item.id);
+      this._stopSession(item.id, true);
       return;
     }
     if (item.kind === "video") {
+      video.addEventListener(
+        "error",
+        () => {
+          if (sess.stopped) return;
+          this.failedIds.add(item.id);
+          this._stopSession(item.id, true);
+        },
+        { once: true, signal: sess.abort.signal }
+      );
       video.src = item.url;
       video.preload = "auto";
       video.play().catch(() => {});
@@ -539,13 +575,14 @@ export class ThumbPlayerManager {
 
     // Adaptive HLS / DASH streaming session via MediaSource
     if (typeof MediaSource === "undefined") {
-      sess.failed = true;
+      this.failedIds.add(item.id);
+      this._stopSession(item.id, true);
       return;
     }
     this._runMseStream(item, video, sess).catch(() => {
       if (!sess.stopped) {
-        sess.failed = true;
-        video.classList.remove("is-playing");
+        this.failedIds.add(item.id);
+        this._stopSession(item.id, true);
       }
     });
   }

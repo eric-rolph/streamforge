@@ -1,6 +1,12 @@
 import { buildCurlCommand, buildFfmpegCommand, buildYtDlpCommand } from "../core/cli-exporter.js";
 import { COMPANION_FORMATS, COMPANION_HW_FORMATS, MSG } from "../core/constants.js";
-import { formatBitrate, formatBytes, formatDuration } from "../core/media-classifier.js";
+import {
+  formatBitrate,
+  formatBytes,
+  formatDuration,
+  formatFriendlyJobError,
+  stripFolderPrefix,
+} from "../core/media-classifier.js";
 import { icon } from "./icons.js";
 import { buildTransferThumbItem, canAutoplayThumb, ThumbPlayerManager } from "./thumb-player.js";
 
@@ -147,6 +153,19 @@ function stashPreviewVideos(container) {
   for (const v of container.querySelectorAll(".preview-deck video[id]")) {
     preservedPreviewVideos.set(v.id, v);
   }
+}
+
+function releaseDetachedPreviewVideos() {
+  for (const v of preservedPreviewVideos.values()) {
+    try {
+      v.pause();
+      v.removeAttribute("src");
+      v.load();
+    } catch {
+      // ignore
+    }
+  }
+  preservedPreviewVideos.clear();
 }
 
 function needsAutoThumbnail(item, videoCountOnTab) {
@@ -553,7 +572,7 @@ function renderFilterBar() {
     type: "search",
     class: "search-input",
     id: "sf-search-input",
-    placeholder: "Filter by title, codec, or URL",
+    placeholder: "Filter media...",
     value: ui.search,
     onInput: (e) => {
       ui.search = e.target.value;
@@ -607,6 +626,23 @@ function renderFilterBar() {
         },
         [icon("checkSquare", 13)]
       ),
+      ui.scope === "tab" && (ui.state.tabItems || []).length > 6
+        ? h(
+            "button",
+            {
+              class: "btn-icon-sq",
+              title: "Clear old detected items and rescan this tab",
+              "aria-label": "Clear tab media",
+              onClick: async () => {
+                await sendMsg(MSG.CLEAR_TAB_MEDIA);
+                await sendMsg(MSG.RESCAN_TAB);
+                showToast("Cleared old items");
+                await refreshState();
+              },
+            },
+            [icon("trash", 12)]
+          )
+        : null,
       h(
         "button",
         {
@@ -846,19 +882,25 @@ function renderMediaStrip(item) {
     const liveTrim = ui.trimValues.get(item.id) || { start: "", end: "" };
     const liveSubIdx = ui.selectedSub.get(item.id) ?? "";
     const liveSub = liveSubIdx !== "" ? subTracks[Number(liveSubIdx)] : null;
-    const res = await sendMsg(MSG.START_DOWNLOAD, {
-      item,
-      variant: liveVar,
-      variantUrl: liveVar?.url || item.url,
-      audioTrack: liveAudio,
-      subtitleTrack: isSub ? { url: item.url, language: "sub" } : liveSub,
-      format: liveFmt,
-      trimStart: ui.trimOpenIds.has(item.id) ? liveTrim.start : "",
-      trimEnd: ui.trimOpenIds.has(item.id) ? liveTrim.end : "",
-      subtitleOnly: isSub,
-      convertSubtitleToSrt: isSub && liveFmt === "srt",
-      targetSubtitleFormat: isSub ? liveFmt : "",
-    });
+    const res =
+      !isSub && item.suggestedAudioId && liveFmt === "mp4" && !ui.trimOpenIds.has(item.id)
+        ? await sendMsg(MSG.PAIR_MERGE_TRACKS, {
+            videoItemId: item.id,
+            audioItemId: item.suggestedAudioId,
+          })
+        : await sendMsg(MSG.START_DOWNLOAD, {
+            item,
+            variant: liveVar,
+            variantUrl: liveVar?.url || item.url,
+            audioTrack: liveAudio,
+            subtitleTrack: isSub ? { url: item.url, language: "sub" } : liveSub,
+            format: liveFmt,
+            trimStart: ui.trimOpenIds.has(item.id) ? liveTrim.start : "",
+            trimEnd: ui.trimOpenIds.has(item.id) ? liveTrim.end : "",
+            subtitleOnly: isSub,
+            convertSubtitleToSrt: isSub && liveFmt === "srt",
+            targetSubtitleFormat: isSub ? liveFmt : "",
+          });
     if (!res.ok) {
       const errText = String(res.error || "Download failed to start");
       if (errText.includes("COMPANION_REQUIRED")) {
@@ -961,7 +1003,7 @@ function renderMediaStrip(item) {
       );
     }
 
-    if (item.suggestedAudioId) {
+    if (item.suggestedAudioId && (fmt !== "mp4" || isTrimOpen)) {
       controls.push(
         h(
           "button",
@@ -1005,6 +1047,7 @@ function renderMediaStrip(item) {
         "button",
         {
           class: `btn-primary ${item.isLive ? "is-record" : ""}`,
+          title: item.suggestedAudioId && fmt === "mp4" && !isTrimOpen ? "Download video + paired audio" : undefined,
           onClick: handleDownload,
         },
         [icon(item.isLive ? "record" : "download", 13), item.isLive ? "Record live" : "Download"]
@@ -1270,6 +1313,7 @@ function renderMediaStrip(item) {
         "div",
         {
           class: `thumb-wrap ${canInlinePreview ? "is-clickable" : ""} ${isThumbLoading ? "is-loading" : ""}`,
+          "data-thumb-id": canAutoplayThumb(item, ui.state.settings) ? item.id : undefined,
           title: canInlinePreview ? "Click to preview clip" : undefined,
           onClick: canInlinePreview ? () => toggleInlinePreview(item, activeVar, isHlsStream) : undefined,
           onMouseenter: canAutoplayThumb(item, ui.state.settings) ? () => thumbPlayers.setHovered(item.id) : undefined,
@@ -1277,7 +1321,6 @@ function renderMediaStrip(item) {
         },
         [
           thumbContent,
-          canAutoplayThumb(item, ui.state.settings) ? thumbPlayers.getOrCreateVideo(item) : null,
           canAutoplayThumb(item, ui.state.settings)
             ? h("div", { class: "thumb-progress" }, [h("span", { class: "thumb-progress-fill" })])
             : null,
@@ -1313,6 +1356,9 @@ function renderNowViewingSpotlight(items) {
   if (!activeItem) return null;
 
   return h("div", { id: "sf-now-viewing", class: "now-viewing-strip" }, [
+    h("span", { class: "nv-thumb" }, [
+      activeItem.poster ? h("img", { src: activeItem.poster, alt: "" }) : icon("film", 12),
+    ]),
     h("span", { class: `nv-dot ${activeItem.domPlaying ? "is-playing" : ""}` }),
     h("div", { class: "nv-meta" }, [
       h("span", { class: "nv-label", text: activeItem.domPlaying ? "PLAYING" : "IN VIEW" }),
@@ -1341,10 +1387,15 @@ function renderNowViewingSpotlight(items) {
           {
             class: "btn-primary nv-btn",
             onClick: async () => {
-              const res = await sendMsg(MSG.START_DOWNLOAD, {
-                item: activeItem,
-                format: activeItem.kind === "audio" || activeItem.isAudioOnly ? "m4a" : "mp4",
-              });
+              const res = activeItem.suggestedAudioId
+                ? await sendMsg(MSG.PAIR_MERGE_TRACKS, {
+                    videoItemId: activeItem.id,
+                    audioItemId: activeItem.suggestedAudioId,
+                  })
+                : await sendMsg(MSG.START_DOWNLOAD, {
+                    item: activeItem,
+                    format: activeItem.kind === "audio" || activeItem.isAudioOnly ? "m4a" : "mp4",
+                  });
               showToast(res.ok ? "Added to download queue" : res.error || "Download failed");
               if (res.ok) await refreshState();
             },
@@ -1372,12 +1423,12 @@ function renderTransferThumb(entry, prefix) {
     "div",
     {
       class: "job-thumb",
+      "data-thumb-id": canPlay ? thumbItem.id : undefined,
       onMouseenter: canPlay ? () => thumbPlayers.setHovered(thumbItem.id) : undefined,
       onMouseleave: canPlay ? () => thumbPlayers.setHovered(null) : undefined,
     },
     [
       entry.poster ? h("img", { src: entry.poster, alt: "", loading: "lazy" }) : icon(iconName, 16),
-      canPlay ? thumbPlayers.getOrCreateVideo(thumbItem) : null,
       canPlay ? h("div", { class: "thumb-progress" }, [h("span", { class: "thumb-progress-fill" })]) : null,
       isRec
         ? h("span", { class: "thumb-duration is-live", text: "LIVE" })
@@ -1631,7 +1682,11 @@ function renderQueueView() {
         renderTransferThumb(job, "job"),
         h("div", { class: "job-meta" }, [
           h("div", { class: "job-head" }, [
-            h("span", { class: "job-title", text: job.filename || job.title }),
+            h("span", {
+              class: "job-title",
+              title: job.filename || job.title || "",
+              text: stripFolderPrefix(job.filename || job.title),
+            }),
             h("span", {
               class: "badge",
               text: (job.format || "MP4").toUpperCase(),
@@ -1646,7 +1701,21 @@ function renderQueueView() {
         h("div", { class: `progress-fill ${fillClass}`, style: isLive ? "" : `width:${job.percent || 0}%` }),
       ]),
       h("div", { class: "job-stats" }, [h("span", { text: statLeft }), h("span", { text: statRight })]),
-      isErr && job.error ? h("div", { class: "job-error", text: job.error }) : null,
+      isErr && job.error
+        ? (() => {
+            const friendly = formatFriendlyJobError(job.error);
+            const showDetails = job.error !== friendly || job.error.length > 90;
+            return h("div", { class: "job-error" }, [
+              h("div", { text: friendly }),
+              showDetails
+                ? h("details", { class: "job-error-details" }, [
+                    h("summary", { text: "Details" }),
+                    h("code", { class: "job-error-raw", text: job.error }),
+                  ])
+                : null,
+            ]);
+          })()
+        : null,
       actions.length ? h("div", { class: "job-actions" }, actions) : null,
     ]);
   });
@@ -1867,7 +1936,11 @@ function renderHistoryView() {
         renderTransferThumb(entry, "hist"),
         h("div", { class: "job-meta" }, [
           h("div", { class: "job-head" }, [
-            h("span", { class: "job-title", text: entry.filename || entry.title }),
+            h("span", {
+              class: "job-title",
+              title: entry.filename || entry.title || "",
+              text: stripFolderPrefix(entry.filename || entry.title),
+            }),
             h("span", { class: "badge", text: (entry.format || "MP4").toUpperCase() }),
           ]),
           h("div", { class: "job-stats" }, [
@@ -2006,7 +2079,7 @@ function renderContentOnly() {
   for (const n of Array.isArray(nodes) ? nodes : [nodes]) {
     if (n) main.appendChild(n);
   }
-  preservedPreviewVideos.clear();
+  releaseDetachedPreviewVideos();
   main.scrollTop = scrollTop;
   if (galFocused) {
     const inp = document.getElementById("sf-gallery-search");
@@ -2082,7 +2155,7 @@ function render() {
   for (const n of Array.isArray(nodes) ? nodes : [nodes]) {
     if (n) main.appendChild(n);
   }
-  preservedPreviewVideos.clear();
+  releaseDetachedPreviewVideos();
   appEl.appendChild(main);
   if (prevScrollTop > 0) main.scrollTop = prevScrollTop;
 
